@@ -13,6 +13,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 import type { TrajectoryEvent, TrajectoryRun } from '@/api/trajectory'
 import AppIcon from '@/components/console/AppIcon.vue'
 import InfoHint from '@/components/common/InfoHint.vue'
+import { formatContext } from '@/stores/models'
 
 echarts.use([
   LineChart,
@@ -26,6 +27,28 @@ echarts.use([
 const props = defineProps<{
   runs: TrajectoryRun[]
   selectedRunId: string
+  /**
+   * 当前会话 Agent 生效的上下文窗口。
+   * 由页面按 Agent 档案解析后传入：> 0 时覆盖历史事件里的旧窗口，
+   * 保证切换 Agent 后图表立即跟随新模型。
+   */
+  contextWindow?: number
+  /** 会话当前真实占用（与聊天页圆环同源），用于画参考线。 */
+  currentUsed?: number
+  /** 当前用户压缩配置里的软/硬水位比例。 */
+  softRatio?: number
+  hardRatio?: number
+  /** 当前会话正在使用的 Agent 名片。 */
+  agent?: {
+    id: string
+    name: string
+    roleTitle: string
+    initial: string
+    gradient: string
+    modelName: string
+    modelSource: string
+    contextLimit: number
+  } | null
 }>()
 
 const CHART_HEIGHT = 240
@@ -64,6 +87,8 @@ const points = computed(() =>
 const compactions = computed(() => events.value.filter((event) => event.type === 'compaction'))
 
 const windowSize = computed<number>(() => {
+  const current = Number(props.contextWindow || 0)
+  if (current > 0) return current
   const fromBudget = compactions.value
     .map((event) => Number(event.budget?.window || 0))
     .filter((value) => value > 0)
@@ -74,8 +99,25 @@ const windowSize = computed<number>(() => {
   return limits.length ? Math.max(...limits) : 128000
 })
 
-// 软/硬水位优先取真实预算；没有压缩记录时按文档默认比例回退。
+/** 按当前 Agent 窗口推导预算；窗口来自 Agent 时优先于历史压缩记录。 */
+const currentBudget = computed(() => {
+  const window = windowSize.value
+  if (Number(props.contextWindow || 0) <= 0) return null
+  const reserve = Math.max(8000, Math.round(window * 0.12))
+  const usable = Math.max(window - reserve, 1)
+  const trigger = props.softRatio && props.softRatio > 0 ? props.softRatio : 0.7
+  const hard = props.hardRatio && props.hardRatio > 0 ? props.hardRatio : 0.88
+  return {
+    reserve,
+    usable,
+    soft: Math.max(Math.round(usable * trigger), 1),
+    hard: Math.max(Math.round(usable * hard), 1),
+  }
+})
+
+// 软/硬水位优先取当前 Agent 的预算；没有 Agent 窗口时回退真实压缩记录或默认比例。
 const softWatermark = computed<number>(() => {
+  if (currentBudget.value) return currentBudget.value.soft
   const values = compactions.value
     .map((event) => Number(event.budget?.soft || 0))
     .filter((value) => value > 0)
@@ -84,6 +126,7 @@ const softWatermark = computed<number>(() => {
 })
 
 const hardWatermark = computed<number>(() => {
+  if (currentBudget.value) return currentBudget.value.hard
   const values = compactions.value
     .map((event) => Number(event.budget?.hard || 0))
     .filter((value) => value > 0)
@@ -107,8 +150,79 @@ const saved = computed(() =>
   ),
 )
 
+const pctOfWindow = (value: number) =>
+  windowSize.value > 0 ? `${((value / windowSize.value) * 100).toFixed(1)}%` : '—'
+
+// 统计卡牌：从标题栏移到趋势图下方，信息密度更高也更易扫读。
+const statCards = computed(() => [
+  ...(Number(props.currentUsed || 0) > 0
+    ? [
+        {
+          key: 'current',
+          label: '当前占用',
+          value: fmt(Number(props.currentUsed)),
+          hint: `占窗口 ${currentUsedPct.value}% · 与聊天页圆环同源`,
+        },
+      ]
+    : []),
+  {
+    key: 'total',
+    label: 'Token 总量',
+    value: fmt(tokens.value.total),
+    hint: '会话（或选中轮次）累计输入 + 输出',
+  },
+  {
+    key: 'io',
+    label: '输入 / 输出',
+    value: `${fmt(tokens.value.input)} / ${fmt(tokens.value.output)}`,
+    hint: '历史各次模型调用的输入与输出之和',
+  },
+  {
+    key: 'window',
+    label: '当前窗口',
+    value: fmt(windowSize.value),
+    hint: '当前 Agent 模型生效的上下文窗口',
+  },
+  {
+    key: 'peak',
+    label: '峰值占用',
+    value: fmt(peak.value),
+    hint: `占窗口 ${pctOfWindow(peak.value)}`,
+  },
+  {
+    key: 'lowest',
+    label: '最低占用',
+    value: fmt(lowest.value),
+    hint: `占窗口 ${pctOfWindow(lowest.value)}`,
+  },
+  {
+    key: 'compact',
+    label: '压缩次数',
+    value: String(compactions.value.length),
+    hint: '本会话记录到的上下文压缩次数',
+  },
+  {
+    key: 'saved',
+    label: '累计释放',
+    value: `${fmt(saved.value)} tok`,
+    hint: '历次压缩前后之差的总和',
+  },
+])
+
 const maxY = computed(() =>
-  Math.max(windowSize.value, peak.value, hardWatermark.value, 1) * 1.02,
+  Math.max(
+    windowSize.value,
+    peak.value,
+    hardWatermark.value,
+    Number(props.currentUsed || 0),
+    1,
+  ) * 1.02,
+)
+
+const currentUsedPct = computed(() =>
+  windowSize.value > 0 && props.currentUsed
+    ? Math.min(100, Math.round((props.currentUsed / windowSize.value) * 100))
+    : 0,
 )
 
 // 每个压缩点：在曲线上的索引 + 压缩前/后数值
@@ -330,6 +444,15 @@ function buildOption(): echarts.EChartsCoreOption {
 
   const refLines = [
     { value: windowSize.value, color: 'rgba(226, 96, 94, 0.55)', label: `窗口上限 ${fmt(windowSize.value)}` },
+    ...(Number(props.currentUsed || 0) > 0
+      ? [
+          {
+            value: Number(props.currentUsed),
+            color: 'rgba(226, 232, 240, 0.72)',
+            label: `当前占用 ${fmt(Number(props.currentUsed))}`,
+          },
+        ]
+      : []),
     { value: hardWatermark.value, color: 'rgba(242, 176, 60, 0.5)', label: `硬水位 ${fmt(hardWatermark.value)}` },
     { value: softWatermark.value, color: 'rgba(126, 224, 210, 0.5)', label: `软水位 ${fmt(softWatermark.value)}` },
   ]
@@ -551,7 +674,10 @@ watch(
   () => renderChart(),
 )
 
-watch([softWatermark, hardWatermark, windowSize, selectedId], () => renderChart())
+watch(
+  [softWatermark, hardWatermark, windowSize, selectedId, () => props.currentUsed],
+  () => renderChart(),
+)
 </script>
 
 <template>
@@ -560,15 +686,6 @@ watch([softWatermark, hardWatermark, windowSize, selectedId], () => renderChart(
       <div>
         <strong>上下文时间线</strong>
         <small>占用曲线 · 软硬水位 · 压缩节点 · 锚点保真与成本回执</small>
-      </div>
-      <div class="ctx-stats">
-        <span><small>Token</small><b>{{ fmt(tokens.total) }}</b></span>
-        <span><small>输入 / 输出</small><b>{{ fmt(tokens.input) }} / {{ fmt(tokens.output) }}</b></span>
-        <span><small>窗口</small><b>{{ fmt(windowSize) }}</b></span>
-        <span><small>峰值</small><b>{{ fmt(peak) }}</b></span>
-        <span><small>最低</small><b>{{ fmt(lowest) }}</b></span>
-        <span><small>压缩</small><b>{{ compactions.length }}</b></span>
-        <span><small>累计节省</small><b>{{ fmt(saved) }} tok</b></span>
       </div>
     </header>
 
@@ -593,6 +710,41 @@ watch([softWatermark, hardWatermark, windowSize, selectedId], () => renderChart(
               <span class="v">{{ row.value }}</span>
             </div>
           </div>
+        </div>
+      </div>
+
+      <!-- 统计卡牌：趋势图下方，替代原先标题栏右侧的一行文本 -->
+      <div class="ctx-stat-grid">
+        <article v-for="card in statCards" :key="card.key" class="ctx-stat-card">
+          <small>{{ card.label }}</small>
+          <strong>{{ card.value }}</strong>
+          <span>{{ card.hint }}</span>
+        </article>
+      </div>
+
+      <!-- 当前会话正在使用的 Agent：名字 + 头像 + 模型配置 -->
+      <div v-if="props.agent" class="ctx-agent-card">
+        <span
+          class="ctx-agent-avatar"
+          :style="{ background: props.agent.gradient }"
+        >
+          {{ props.agent.initial }}
+        </span>
+        <div class="ctx-agent-identity">
+          <strong>{{ props.agent.name }}</strong>
+          <small>{{ props.agent.roleTitle || '当前会话生效 Agent' }}</small>
+        </div>
+        <div class="ctx-agent-model">
+          <span class="model-chip">{{ props.agent.modelName || '未指定模型' }}</span>
+          <span class="model-chip">
+            上下文
+            {{
+              props.agent.contextLimit
+                ? formatContext(props.agent.contextLimit)
+                : '—'
+            }}
+          </span>
+          <span class="model-chip muted">{{ props.agent.modelSource }}</span>
         </div>
       </div>
 
@@ -711,28 +863,120 @@ watch([softWatermark, hardWatermark, windowSize, selectedId], () => renderChart(
   font-size: 11px;
 }
 
-.ctx-stats {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 14px;
+/* 统计卡牌：趋势图下方，替代原先标题栏右侧的文本行 */
+.ctx-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+  gap: 8px;
 }
 
-.ctx-stats span {
+.ctx-stat-card {
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
-  gap: 1px;
+  gap: 3px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background:
+    linear-gradient(150deg, rgba(91, 140, 255, 0.07), rgba(255, 255, 255, 0.015));
 }
 
-.ctx-stats small {
+.ctx-stat-card small {
   font-size: 10px;
+  letter-spacing: 0.04em;
   color: var(--text-3);
 }
 
-.ctx-stats b {
+.ctx-stat-card strong {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-1);
+}
+
+.ctx-stat-card span {
+  font-size: 9.5px;
+  line-height: 1.4;
+  color: var(--text-3);
+}
+
+/* 当前 Agent 名片：头像 + 名字 + 模型配置 */
+.ctx-agent-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 13px;
+  border: 1px solid rgba(55, 208, 196, 0.28);
+  border-radius: 10px;
+  background:
+    repeating-linear-gradient(
+      118deg,
+      rgba(55, 208, 196, 0.04) 0 1px,
+      transparent 1px 7px
+    ),
+    linear-gradient(140deg, rgba(9, 34, 48, 0.7), rgba(8, 14, 28, 0.55));
+}
+
+.ctx-agent-avatar {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 50%;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1;
+  color: #041018;
+  box-shadow: 0 0 0 1px rgba(55, 208, 196, 0.35), 0 0 18px rgba(55, 208, 196, 0.18);
+}
+
+.ctx-agent-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ctx-agent-identity strong {
+  font-size: 13px;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-agent-identity small {
+  font-size: 10.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-agent-model {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.model-chip {
+  padding: 2px 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  color: #cdefff;
+  border: 1px solid rgba(55, 208, 196, 0.32);
+  border-radius: 6px 2px 6px 2px;
+  background: rgba(55, 208, 196, 0.09);
+}
+
+.model-chip.muted {
+  color: var(--text-3);
+  border-color: var(--line);
+  background: rgba(255, 255, 255, 0.02);
 }
 
 /* 图表容器：Adorner 的定位基准 */

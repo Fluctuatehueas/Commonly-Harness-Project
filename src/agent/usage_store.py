@@ -69,35 +69,54 @@ def _session_summary(rounds: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-async def read_usage(store: Any, *, user_id: str, thread_id: str) -> dict[str, Any]:
+async def read_usage(
+    store: Any,
+    *,
+    user_id: str,
+    thread_id: str,
+    context_window: int | None = None,
+) -> dict[str, Any]:
     """读取会话用量；无记录时返回空结构。
 
     ``session.context_window`` 与 ``session.context_used`` 是运行时附加字段，
-    让前端不用再维护本地上下文窗口常量。
+    让前端不用再维护本地上下文窗口常量。``context_window`` 由调用方按会话
+    当前 Agent 的有效模型窗口传入，未传时回退该用户全局配置。
     """
     if store is None or not user_id or not thread_id:
-        return _with_context_window({"rounds": [], "session": _session_summary([])}, user_id)
+        return _with_context_window(
+            {"rounds": [], "session": _session_summary([])},
+            user_id,
+            context_window,
+        )
     item = await store.aget(usage_namespace(user_id, thread_id), SESSION_KEY)
     if item is None:
-        return _with_context_window({"rounds": [], "session": _session_summary([])}, user_id)
+        return _with_context_window(
+            {"rounds": [], "session": _session_summary([])},
+            user_id,
+            context_window,
+        )
     value = dict(item.value or {})
     rounds = [dict(entry) for entry in value.get("rounds", []) if isinstance(entry, dict)]
     return _with_context_window(
-        {"rounds": rounds, "session": _session_summary(rounds)}, user_id
+        {"rounds": rounds, "session": _session_summary(rounds)},
+        user_id,
+        context_window,
     )
 
 
 def _with_context_window(
-    usage: dict[str, Any], user_id: str | None = None
+    usage: dict[str, Any],
+    user_id: str | None = None,
+    context_window: int | None = None,
 ) -> dict[str, Any]:
     """给会话用量补上真实上下文窗口与当前占用。
 
-    窗口取该用户生效的模型配置，而不是进程启动时读到的全局常量：
-    用户在设置页或 Agent 档案里调整上下文上限后，前端圆环应立即跟随。
+    窗口优先取调用方按会话 Agent 解析出的值；缺失时才回退该用户生效的
+    模型配置，最后才是进程启动时读到的全局常量。
     """
     session = dict(usage.get("session") or {})
-    window = 0
-    if user_id:
+    window = int(context_window or 0)
+    if window <= 0 and user_id:
         try:
             window = int(context_limit_for(user_id))
         except Exception:
@@ -156,3 +175,34 @@ async def delete_usage(store: Any, *, user_id: str, thread_id: str) -> None:
     if store is None or not user_id or not thread_id:
         return
     await store.adelete(usage_namespace(user_id, thread_id), SESSION_KEY)
+
+
+async def set_context_used(
+    store: Any,
+    *,
+    user_id: str,
+    thread_id: str,
+    used_tokens: int,
+) -> None:
+    """人工压缩后同步「当前上下文占用」。
+
+    只改写最近一轮的 ``input``（该字段代表当前上下文占用），不动 ``input_spent``
+    与历轮输出，因此「本会话总消耗」仍然保持真实计费口径。
+    """
+    if store is None or not user_id or not thread_id:
+        return
+    namespace = usage_namespace(user_id, thread_id)
+    item = await store.aget(namespace, SESSION_KEY)
+    if item is None:
+        return
+    value = dict(item.value or {})
+    rounds = [dict(entry) for entry in value.get("rounds", []) if isinstance(entry, dict)]
+    if not rounds:
+        return
+    rounds[-1]["input"] = max(int(used_tokens), 0)
+    await store.aput(
+        namespace,
+        SESSION_KEY,
+        {"rounds": rounds, "session": _session_summary(rounds)},
+        index=False,
+    )

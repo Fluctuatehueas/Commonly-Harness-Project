@@ -19,6 +19,14 @@ from pathlib import Path
 from typing import Any
 
 _BASE = Path(__file__).resolve().parent
+# 兼容两种运行方式：独立脚本 / 仓库内模块导入；自动定位仓库 src 与生成桩目录
+_REPO_ROOT = next(
+    (parent for parent in _BASE.parents if (parent / "src" / "agent").is_dir()),
+    _BASE.parents[2],
+)
+for _path in (str(_BASE), str(_REPO_ROOT / "src"), str(_REPO_ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 sys.path[:0] = [str(_BASE / "model"), str(_BASE / "grpc_service")]
 
 import grpc  # noqa: E402
@@ -33,7 +41,12 @@ import Harness_pb2_grpc  # noqa: E402
 import Session_pb2_grpc  # noqa: E402
 import Trajectory_pb2_grpc  # noqa: E402
 
-from agent.config import PLANNER_ENABLED, PLANNER_MAX_STEPS  # noqa: E402
+try:  # 本地系统未内置 Planner，缺失时按关闭处理
+    from agent.config import PLANNER_ENABLED, PLANNER_MAX_STEPS  # noqa: E402
+except ImportError:  # pragma: no cover - 宿主差异兜底
+    PLANNER_ENABLED = False
+    PLANNER_MAX_STEPS = 0
+
 from agent.hitl import RESUME_SCHEMA  # noqa: E402
 from agent.schema import HarnessContext  # noqa: E402
 from api.agent_loader import AgentLoader  # noqa: E402
@@ -42,17 +55,17 @@ from api.message_utils import (  # noqa: E402
     make_session_title,
     serialize_interrupt,
 )
-from protocals.scripts.file_service import FileServiceServicer  # noqa: E402
-from protocals.scripts.harness_service import HarnessServiceServicer  # noqa: E402
-from protocals.scripts.session_service import SessionServiceServicer  # noqa: E402
-from protocals.scripts.tool_client import (  # noqa: E402
+from file_service import FileServiceServicer  # noqa: E402
+from harness_service import HarnessServiceServicer  # noqa: E402
+from session_service import SessionServiceServicer  # noqa: E402
+from tool_client import (  # noqa: E402
     CONTRACT_VERSION,
     CSharpToolService,
     build_langchain_tools,
     set_tool_context,
     wait_until_ready,
 )
-from protocals.scripts.trajectory_service import TrajectoryServiceServicer  # noqa: E402
+from trajectory_service import TrajectoryServiceServicer  # noqa: E402
 
 
 logger = logging.getLogger(__name__)
@@ -874,7 +887,6 @@ class ChatServiceServicer(Agent_pb2_grpc.ChatServiceServicer):
                     user_id=user_id,
                     username=username,
                     thread_id=thread_id,
-                    mode=mode_name,
                 )
 
                 stream = agent.astream(
@@ -1262,6 +1274,30 @@ class GrpcChatRuntime:
         logger.info("gRPC ChatService 已停止")
 
 
+class GrpcAgentLoader(AgentLoader):
+    """gRPC 桥接专用加载器：C# 工具通过 provider 注入，并补充中断登记。
+
+    本地 Harness 的 AgentLoader 没有 planner/中断追踪概念；这里用进程内字典
+    补齐 ChatService 需要的三个方法，不侵入核心加载器。
+    """
+
+    def __init__(self, *, extra_tools_provider: Any = None) -> None:
+        super().__init__(extra_tools_provider=extra_tools_provider)
+        self._interrupted_threads: dict[str, str] = {}
+
+    def interrupted_graph(self, thread_id: str) -> str:
+        return self._interrupted_threads.get(thread_id, "")
+
+    def mark_interrupted(self, thread_id: str, graph_name: str) -> None:
+        self._interrupted_threads[thread_id] = graph_name
+
+    def clear_interrupted(self, thread_id: str) -> None:
+        self._interrupted_threads.pop(thread_id, None)
+
+    async def get_planner(self) -> Any:
+        raise NotImplementedError("本地系统未启用 Planner，请保持 PLANNER_ENABLED=0")
+
+
 async def start_grpc_chat_service(
     *,
     host: str = "127.0.0.1",
@@ -1284,12 +1320,9 @@ async def start_grpc_chat_service(
         )
         ready = await wait_until_ready(tool_service, timeout=wait_timeout)
         logger.info("C# ToolService 就绪，技能数=%s", len(ready.skills))
-        extra_tools, task_only = await build_langchain_tools(tool_service)
-        loader = AgentLoader(
-            extra_tools=extra_tools,
-            task_only_tool_names=task_only,
-            enable_sandbox=False,
-        )
+        extra_tools, _task_only = await build_langchain_tools(tool_service)
+        # C# 工具作为外部工具注入；CHAT/TASK 的可见性差异本轮暂不区分。
+        loader = GrpcAgentLoader(extra_tools_provider=lambda _user_id: extra_tools)
         await loader.initialize()
     except BaseException:
         if loader is not None:

@@ -1,30 +1,38 @@
 <script setup lang="ts">
 // 插件市场：单页展示全部插件，卡片点开右侧可拖拽抽屉
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Compass, Search, Upload } from '@element-plus/icons-vue'
+import type { UploadFile } from 'element-plus'
+import { Compass, Plus, Search, Upload } from '@element-plus/icons-vue'
 import TopNav from '@/components/console/TopNav.vue'
 import PluginCard from '@/components/plugins/PluginCard.vue'
 import PluginDetailDrawer from '@/components/plugins/PluginDetailDrawer.vue'
 import PluginJobBar from '@/components/plugins/PluginJobBar.vue'
 import {
   deletePlugin,
+  fetchMyPublishes,
   fetchPluginCatalog,
   fetchPluginJobs,
   fetchPlugins,
   fetchPluginUpdates,
   importDshSkill,
+  inspectPluginPackage,
+  publishPluginPackage,
   restartPlugin,
   startPluginInstall,
   togglePlugin,
   updatePlugin,
-  uploadPluginZip,
+  updatePublishedPlugin,
+  yankPublishedVersion,
 } from '@/api/plugins'
 import type {
   PluginCardModel,
   PluginInstalledItem,
   PluginJob,
   PluginMarketItem,
+  PluginPublishDraft,
+  PluginPublishMetadata,
+  PluginPublishRow,
   PluginUpdateItem,
 } from '@/types/plugins'
 
@@ -36,6 +44,7 @@ const SOURCES = [
   { value: 'community', label: '社区' },
   { value: 'private', label: '私有市场' },
   { value: 'public', label: '公共市场' },
+  { value: 'market', label: '本机市场' },
   { value: 'local', label: '本地目录' },
   { value: 'dsh', label: 'DSH 转译' },
   { value: 'remote', label: '远程服务' },
@@ -65,9 +74,7 @@ const activeJobs = ref<PluginJob[]>([])
 const jobsClosed = ref(false)
 let jobTimer: number | undefined
 
-const uploadInput = ref<HTMLInputElement | null>(null)
 const busyId = ref('')
-
 const updateMap = computed(() => {
   const map = new Map<string, PluginUpdateItem>()
   for (const item of updates.value) map.set(item.plugin_id, item)
@@ -285,10 +292,6 @@ async function installItem(item: PluginCardModel) {
   }
 }
 
-function pickUpload() {
-  uploadInput.value?.click()
-}
-
 async function importDshItem(item: PluginCardModel) {
   try {
     const result = await importDshSkill(item.plugin_id, item.version)
@@ -300,19 +303,224 @@ async function importDshItem(item: PluginCardModel) {
   }
 }
 
-async function onUploadChange(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
+// ---------- 发布到市场 ----------
+
+const publishOpen = ref(false)
+const publishBusy = ref(false)
+const publishFile = ref<File | null>(null)
+const publishDraft = ref<PluginPublishDraft | null>(null)
+const publishForm = ref({
+  name: '',
+  description: '',
+  authorName: '',
+  authorHomepage: '',
+  license: '',
+  tags: [] as string[],
+  capabilities: [] as string[],
+  permissions: [] as string[],
+  harnessMin: '1.1.0',
+  harnessMax: '1.x',
+})
+
+const tagEditing = ref(false)
+const tagDraft = ref('')
+const tagInputRef = ref<{ focus: () => void } | null>(null)
+
+const myOpen = ref(false)
+const myBusy = ref(false)
+const myRows = ref<PluginPublishRow[]>([])
+
+const editOpen = ref(false)
+const editBusy = ref(false)
+const editRow = ref<PluginPublishRow | null>(null)
+const editForm = ref({
+  name: '',
+  description: '',
+  authorName: '',
+  authorHomepage: '',
+  license: '',
+  tags: '',
+})
+
+function pickPublish() {
+  publishOpen.value = true
+}
+
+function resetPublish() {
+  publishFile.value = null
+  publishDraft.value = null
+  publishForm.value = {
+    name: '',
+    description: '',
+    authorName: '',
+    authorHomepage: '',
+    license: '',
+    tags: [],
+    capabilities: [],
+    permissions: [],
+    harnessMin: '1.1.0',
+    harnessMax: '1.x',
+  }
+  tagEditing.value = false
+  tagDraft.value = ''
+}
+
+function startTag() {
+  tagEditing.value = true
+  nextTick(() => tagInputRef.value?.focus())
+}
+
+function commitTag() {
+  const value = tagDraft.value.trim()
+  if (value && !publishForm.value.tags.includes(value)) {
+    publishForm.value.tags.push(value)
+  }
+  tagDraft.value = ''
+  tagEditing.value = false
+}
+
+function removeTag(index: number) {
+  publishForm.value.tags.splice(index, 1)
+}
+
+async function onPublishFileChange(uploadFile: UploadFile) {
+  const file = uploadFile.raw
   if (!file) return
   if (!file.name.toLowerCase().endsWith('.zip')) {
     flash('只支持 ZIP 插件包', 'err')
     return
   }
+  publishBusy.value = true
   try {
-    const result = await uploadPluginZip(file)
-    afterStartJob(result.job)
-    flash(`已开始安装 ${file.name}`)
+    const info = await inspectPluginPackage(file)
+    publishFile.value = file
+    publishDraft.value = info.draft
+    publishForm.value = {
+      name: info.draft.name || '',
+      description: info.draft.description || '',
+      authorName: info.draft.author?.name || '',
+      authorHomepage: info.draft.author?.homepage || '',
+      license: info.draft.license || '',
+      tags: [...(info.draft.tags || [])],
+      capabilities: [...(info.draft.capabilities || [])],
+      permissions: [...(info.draft.permissions || [])],
+      harnessMin: info.draft.harnessVersion?.min || '1.1.0',
+      harnessMax: info.draft.harnessVersion?.max || '1.x',
+    }
+  } catch (err) {
+    publishFile.value = null
+    publishDraft.value = null
+    flash((err as Error).message, 'err')
+  } finally {
+    publishBusy.value = false
+  }
+}
+
+function publishMetadata(): PluginPublishMetadata {
+  const form = publishForm.value
+  return {
+    name: form.name.trim() || undefined,
+    description: form.description.trim() || undefined,
+    author_name: form.authorName.trim() || undefined,
+    author_homepage: form.authorHomepage.trim() || undefined,
+    license: form.license.trim() || undefined,
+    tags: form.tags,
+    capabilities: form.capabilities,
+    permissions: form.permissions,
+    harness_min: form.harnessMin.trim() || undefined,
+    harness_max: form.harnessMax.trim() || undefined,
+  }
+}
+
+async function submitPublish(overwrite = false) {
+  if (!publishFile.value || publishBusy.value) return
+  publishBusy.value = true
+  try {
+    await publishPluginPackage(publishFile.value, publishMetadata(), overwrite)
+    flash(`已发布 ${publishForm.value.name} ${publishDraft.value?.version || ''}`)
+    publishOpen.value = false
+    resetPublish()
+    await loadAll(true)
+    if (myOpen.value) await loadMyPublishes()
+  } catch (err) {
+    flash((err as Error).message, 'err')
+  } finally {
+    publishBusy.value = false
+  }
+}
+
+async function loadMyPublishes() {
+  myBusy.value = true
+  try {
+    myRows.value = await fetchMyPublishes()
+  } catch (err) {
+    flash((err as Error).message, 'err')
+  } finally {
+    myBusy.value = false
+  }
+}
+
+async function openMyPublishes() {
+  myOpen.value = true
+  await loadMyPublishes()
+}
+
+function openEditPublish(raw: unknown) {
+  const row = raw as PluginPublishRow
+  editRow.value = row
+  editForm.value = {
+    name: row.name || '',
+    description: row.description || '',
+    authorName: row.author?.name || '',
+    authorHomepage: row.author?.homepage || '',
+    license: row.license || '',
+    tags: (row.tags || []).join(', '),
+  }
+  editOpen.value = true
+}
+
+async function saveEditPublish() {
+  if (!editRow.value || editBusy.value) return
+  editBusy.value = true
+  try {
+    await updatePublishedPlugin(editRow.value.plugin_id, editRow.value.version, {
+      name: editForm.value.name.trim() || undefined,
+      description: editForm.value.description.trim() || undefined,
+      author_name: editForm.value.authorName.trim() || undefined,
+      author_homepage: editForm.value.authorHomepage.trim() || undefined,
+      license: editForm.value.license.trim() || undefined,
+      tags: editForm.value.tags
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean),
+    })
+    flash('发布信息已更新')
+    editOpen.value = false
+    await loadMyPublishes()
+    await loadAll(true)
+  } catch (err) {
+    flash((err as Error).message, 'err')
+  } finally {
+    editBusy.value = false
+  }
+}
+
+async function yankPublish(raw: unknown) {
+  const row = raw as PluginPublishRow
+  try {
+    await ElMessageBox.confirm(
+      `下架 ${row.name}@${row.version}？已安装用户不受影响。`,
+      '下架插件',
+      { type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await yankPublishedVersion(row.plugin_id, row.version)
+    flash(`已下架 ${row.name}@${row.version}`)
+    await loadMyPublishes()
+    await loadAll(true)
   } catch (err) {
     flash((err as Error).message, 'err')
   }
@@ -467,14 +675,10 @@ onBeforeUnmount(() => {
         <el-button type="primary" :icon="Compass" :loading="loading" @click="discover">
           发现
         </el-button>
-        <el-button :icon="Upload" @click="pickUpload">上传插件包</el-button>
-        <input
-          ref="uploadInput"
-          type="file"
-          accept=".zip"
-          class="hidden-input"
-          @change="onUploadChange"
-        />
+        <el-button type="primary" :icon="Upload" @click="pickPublish">
+          发布插件
+        </el-button>
+        <el-button @click="openMyPublishes">我的发布</el-button>
       </section>
 
       <p v-if="error" class="error-note">{{ error }}</p>
@@ -534,6 +738,253 @@ onBeforeUnmount(() => {
       :jobs="activeJobs"
       @dismiss="jobsClosed = true"
     />
+
+    <el-dialog
+      v-model="publishOpen"
+      title="发布插件"
+      width="760px"
+      :close-on-click-modal="false"
+      @closed="resetPublish"
+    >
+      <el-form label-width="88px" label-position="left">
+        <el-row :gutter="12">
+          <el-col :span="12">
+            <el-form-item label="插件 ID">
+              <el-input
+                :model-value="publishDraft?.plugin_id || ''"
+                disabled
+                placeholder="上传后自动填充"
+              />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="版本">
+              <el-input
+                :model-value="publishDraft?.version || ''"
+                disabled
+                placeholder="上传后自动填充"
+              />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-row :gutter="12">
+          <el-col :span="12">
+            <el-form-item label="名称">
+              <el-input v-model="publishForm.name" maxlength="120" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="作者">
+              <el-input v-model="publishForm.authorName" maxlength="120" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-row :gutter="12">
+          <el-col :span="12">
+            <el-form-item label="作者主页">
+              <el-input v-model="publishForm.authorHomepage" maxlength="300" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="许可证">
+              <el-input v-model="publishForm.license" maxlength="120" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="描述">
+          <el-input
+            v-model="publishForm.description"
+            type="textarea"
+            :rows="2"
+            maxlength="4000"
+          />
+        </el-form-item>
+        <el-form-item label="标签">
+          <div class="tag-editor">
+            <el-tag
+              v-for="(tag, index) in publishForm.tags"
+              :key="`${tag}-${index}`"
+              closable
+              size="small"
+              @close="removeTag(index)"
+            >
+              {{ tag }}
+            </el-tag>
+            <el-input
+              v-if="tagEditing"
+              ref="tagInputRef"
+              v-model="tagDraft"
+              class="tag-input"
+              size="small"
+              placeholder="输入后回车"
+              @keyup.enter="commitTag"
+              @blur="commitTag"
+            />
+            <el-button
+              v-else
+              class="tag-add"
+              round
+              size="small"
+              :icon="Plus"
+              @click="startTag"
+            >
+              标签
+            </el-button>
+          </div>
+        </el-form-item>
+        <el-row :gutter="12">
+          <el-col :span="12">
+            <el-form-item label="能力">
+              <el-select
+                v-model="publishForm.capabilities"
+                multiple
+                class="full-width"
+              >
+                <el-option
+                  v-for="cap in CAPABILITIES"
+                  :key="cap"
+                  :label="cap"
+                  :value="cap"
+                />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="权限">
+              <el-select
+                v-model="publishForm.permissions"
+                multiple
+                allow-create
+                filterable
+                class="full-width"
+              >
+                <el-option
+                  v-for="perm in [
+                    'storage',
+                    'secret',
+                    'net',
+                    'process',
+                    'fs:read',
+                    'fs:write',
+                    'context:read',
+                    'ui',
+                  ]"
+                  :key="perm"
+                  :label="perm"
+                  :value="perm"
+                />
+              </el-select>
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-row :gutter="12">
+          <el-col :span="14">
+            <el-form-item label="宿主版本">
+              <div class="inline-fields">
+                <el-input v-model="publishForm.harnessMin" placeholder="1.1.0" />
+                <span>~</span>
+                <el-input v-model="publishForm.harnessMax" placeholder="1.x" />
+              </div>
+            </el-form-item>
+          </el-col>
+          <el-col :span="10">
+            <el-form-item label="运行方式">
+              <span class="muted">
+                {{ publishDraft?.runtime?.kind || '-' }} /
+                {{ publishDraft?.transport?.kind || '-' }}
+              </span>
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="插件包">
+          <el-upload
+            class="publish-upload"
+            drag
+            accept=".zip"
+            :auto-upload="false"
+            :show-file-list="false"
+            :on-change="onPublishFileChange"
+          >
+            <el-icon class="el-icon--upload"><Upload /></el-icon>
+            <div class="el-upload__text">
+              拖拽 ZIP 到这里，或 <em>点击选择文件</em>
+            </div>
+            <template #tip>
+              <div class="el-upload__tip">
+                最大 32 MB · 自动解析清单并回填上方表单
+              </div>
+            </template>
+          </el-upload>
+          <div v-if="publishFile" class="publish-file">
+            已选择：<code>{{ publishFile.name }}</code>
+            <span>{{ Math.ceil(publishFile.size / 1024) }} KB</span>
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="publishOpen = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="publishBusy"
+          :disabled="!publishFile || !publishDraft"
+          @click="submitPublish()"
+        >
+          发布
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="myOpen" title="我的发布" width="880px">
+      <div v-loading="myBusy">
+        <el-table v-if="myRows.length" :data="myRows" size="small">
+          <el-table-column prop="name" label="名称" min-width="140" />
+          <el-table-column prop="plugin_id" label="插件 ID" min-width="150" />
+          <el-table-column prop="version" label="版本" width="90" />
+          <el-table-column prop="status" label="状态" width="90" />
+          <el-table-column label="大小" width="100">
+            <template #default="{ row }">
+              {{ Math.ceil(Number(row.size_bytes || 0) / 1024) }} KB
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="150">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="openEditPublish(row)">编辑</el-button>
+              <el-button link type="danger" @click="yankPublish(row)">下架</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-empty v-else description="还没有发布过插件" />
+      </div>
+    </el-dialog>
+
+    <el-dialog v-model="editOpen" title="编辑发布信息" width="560px">
+      <el-form label-width="96px" label-position="left">
+        <el-form-item label="名称">
+          <el-input v-model="editForm.name" maxlength="120" />
+        </el-form-item>
+        <el-form-item label="描述">
+          <el-input v-model="editForm.description" type="textarea" :rows="3" />
+        </el-form-item>
+        <el-form-item label="作者">
+          <el-input v-model="editForm.authorName" maxlength="120" />
+        </el-form-item>
+        <el-form-item label="作者主页">
+          <el-input v-model="editForm.authorHomepage" maxlength="300" />
+        </el-form-item>
+        <el-form-item label="许可证">
+          <el-input v-model="editForm.license" maxlength="120" />
+        </el-form-item>
+        <el-form-item label="标签">
+          <el-input v-model="editForm.tags" placeholder="用英文逗号分隔" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editOpen = false">取消</el-button>
+        <el-button type="primary" :loading="editBusy" @click="saveEditPublish">
+          保存
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -637,5 +1088,45 @@ onBeforeUnmount(() => {
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--bg-panel);
+}
+.full-width {
+  width: 100%;
+}
+.inline-fields {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.muted {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.publish-upload {
+  width: 100%;
+}
+.publish-upload :deep(.el-upload) {
+  width: 100%;
+}
+.publish-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.tag-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+.tag-input {
+  width: 140px;
+}
+.tag-add {
+  border-style: dashed;
 }
 </style>

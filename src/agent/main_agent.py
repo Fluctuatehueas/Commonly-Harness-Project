@@ -40,6 +40,10 @@ from agent.user_data import (
     model_settings,
     user_skills_root,
 )
+from agent.project_context import current_project_optional
+from agent.project_files import read_project_skill
+from agent.quick_options import PROMPT_SECTION as QUICK_OPTIONS_SECTION
+from agent.tools.project_resource_tools import create_project_resource_tools
 from agent.tools.command_tools import create_command_tools
 from agent.memory.prompts import build_web_search_policy
 from agent.middlewares.agent_protection import build_agent_protection_middleware
@@ -112,6 +116,7 @@ SYNC_SUBAGENT_CONFIG_FILES: list[str | Path] = [
     config_path("parallel_executor.yaml"),
     config_path("web_researcher.yaml"),
     config_path("vision_analyst.yaml"),
+    config_path("image_processor.yaml"),
     config_path("skill_curator.yaml"),
     # 通用角色：覆盖普通对话里最常见的调研 / 执行 / 审查三类分工。
     config_path("researcher.yaml"),
@@ -221,6 +226,8 @@ def _binding_skill_section(user_id: str, names: list[str]) -> str:
     user_root = user_skills_root(user_id) / "main"
     builtin_root = Path(SKILLS_ROOT) / "main"
     disabled = builtin_disabled_keys(user_id)
+    project = current_project_optional()
+    project_root = project.root if project and project.root is not None else None
     parts: list[str] = []
     total = 0
     for name in names[:8]:
@@ -233,6 +240,15 @@ def _binding_skill_section(user_id: str, names: list[str]) -> str:
                 continue
         skill_file = skill_dir / "SKILL.md"
         if not skill_file.is_file():
+            # 回退到项目级技能：只读 SKILL.md，不复制到用户技能库。
+            content = read_project_skill(project_root, name) if project_root else None
+            if content is None:
+                continue
+            chunk = content[: min(4000, 8000 - total)]
+            if not chunk:
+                continue
+            total += len(chunk)
+            parts.append(f"- {name}（项目技能）：\n{chunk}")
             continue
         try:
             text = skill_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -279,6 +295,7 @@ async def create_main_agent(
     agent_context: HarnessAgentContextBase | None = None,
     scheduler_enabled: bool = True,
     command_binding: dict[str, Any] | None = None,
+    extra_tools: Iterable[Any] = (),
 ) -> Any:
     """创建绑定用户身份、持久化资源和共享沙箱的主 Agent 图。
 
@@ -501,6 +518,10 @@ async def create_main_agent(
         ),
         create_run_in_sandbox_tool(sandbox_backend),
         *skill_management_tools,
+        # 项目级技能读取与项目级插件调用：运行期读取当前项目，不固化路径。
+        *create_project_resource_tools(user_id=user_id),
+        # 外部工具（gRPC C# ToolService 等）；命名冲突由 _ensure_unique_tool_names 拦截。
+        *extra_tools,
     ]
     if context.mode is AgentMode.TEAM:
         assert isinstance(context, TeamAgentContext)
@@ -582,7 +603,8 @@ async def create_main_agent(
         "不要用 `run_in_sandbox` 手动安装语言运行时，也不要在本机安装系统包或新建环境。\n"
         "- 只有项目会话才调用 `publish_to_project` 把成品落到本机；"
         "自由会话不要调用。中间脚本、日志、测试夹具不要发布。\n"
-        "- `/.commonharness/` 是项目保留目录，禁止读写。\n"
+        "- `/.commonharness/` 只开放 limits / preferences / version / skills / plugins 五个子目录；"
+        "`project.json` 与其它子目录禁止读写。\n"
         f"{host_policy}"
     )
     # 时间感知改为按需工具：静态提示不会随秒级时间变化，避免破坏请求前缀缓存。
@@ -678,6 +700,14 @@ async def create_main_agent(
     skill_section = _binding_skill_section(user_id, bound_skills)
     if skill_section:
         full_system_prompt = f"{full_system_prompt}\n\n{skill_section}"
+    # 快捷选项：用户可在设置页关闭；关闭后不注入指令，后端也不解析标记。
+    quick_options_enabled = bool(
+        effective_model.get(
+            "quick_options_enabled", agent_config.QUICK_OPTIONS_ENABLED
+        )
+    )
+    if quick_options_enabled:
+        full_system_prompt = f"{full_system_prompt}{QUICK_OPTIONS_SECTION}"
 
     # 中间件顺序具有语义：before_* 按声明顺序运行，after_* 反序运行。
     return create_deep_agent(
@@ -698,7 +728,7 @@ async def create_main_agent(
             ExperienceInjectionMiddleware(),
             PdcGuardMiddleware(summary_model),
             # 只读观测：上下文占用日志 + 过程轨迹落库，不修改 state。
-            ContextWindowMonitorMiddleWare(),
+            ContextWindowMonitorMiddleWare(context_limit=effective_context_limit),
             # after_agent 把最终回答的 Token 消耗累计写入 Store（会话统计）。
             TokenUsageMiddleware(),
             # 轨迹结束事件落库后，再异步执行经验/归因/候选编排。
@@ -716,6 +746,8 @@ async def create_main_agent(
                 model_run_limit=MAIN_AGENT_MODEL_RUN_LIMIT,
                 tool_run_limit=MAIN_AGENT_TOOL_RUN_LIMIT,
                 enable_compaction_tool=True,
+                # 压缩水位必须跟随本轮 Agent 的有效窗口，与轨迹/原始圆环口径一致。
+                context_limit=effective_context_limit,
             ),
             # after_agent 阶段反序执行，最后写回用户长期偏好。
             MemoryUpdateMiddleware(summary_model),

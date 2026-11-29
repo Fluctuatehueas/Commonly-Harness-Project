@@ -47,7 +47,9 @@ def binding_hash(raw: Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 
-async def validate_binding(user_id: str, raw: Any) -> list[str]:
+async def validate_binding(
+    user_id: str, raw: Any, *, project_root: Path | None = None
+) -> list[str]:
     """返回不合法绑定项；空列表表示全部有效。"""
     data = normalize_binding(raw)
     if not data:
@@ -57,6 +59,7 @@ async def validate_binding(user_id: str, raw: Any) -> list[str]:
     if data["skills"]:
         from agent.config import SKILLS_ROOT
         from agent.user_data import builtin_disabled_keys, user_skills_root
+        from agent.project_files import read_project_skill
 
         user_root = user_skills_root(user_id) / "main"
         builtin_root = Path(SKILLS_ROOT) / "main"
@@ -68,6 +71,8 @@ async def validate_binding(user_id: str, raw: Any) -> list[str]:
                 (builtin_root / name / "SKILL.md").is_file()
                 and f"main:{name}" not in disabled
             ):
+                continue
+            if project_root is not None and read_project_skill(project_root, name):
                 continue
             problems.append(f"技能不存在或已停用: {name}")
 
@@ -81,10 +86,13 @@ async def validate_binding(user_id: str, raw: Any) -> list[str]:
 
     if data["plugin_ids"]:
         from plugin_bus.runtime import get_plugin_runtime
+        from agent.project_files import list_project_plugins
 
         runtime = get_plugin_runtime(user_id)
         await runtime.initialize()
         known = set(runtime.installed_map().keys())
+        if project_root is not None:
+            known.update(item["plugin_id"] for item in list_project_plugins(project_root))
         for item in data["plugin_ids"]:
             if item not in known:
                 problems.append(f"插件未安装: {item}")

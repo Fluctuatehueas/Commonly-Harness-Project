@@ -44,10 +44,12 @@ export function buildTree(items: FileMeta[]): TreeNode[] {
   const root: TreeNode[] = []
   for (const file of items) {
     const parts = segments(file.path)
-    const name = parts[parts.length - 1] ?? file.path
+    if (!parts.length) continue
     let level = root
     let currentPath = ''
-    for (let index = 0; index < parts.length - 1; index += 1) {
+    // 空目录条目本身就是目录：路径全部分段都建成 folder；文件则只建父级。
+    const folderCount = file.is_dir ? parts.length : parts.length - 1
+    for (let index = 0; index < folderCount; index += 1) {
       const folderName = parts[index]
       if (folderName === undefined) continue
       currentPath += `/${folderName}`
@@ -64,6 +66,8 @@ export function buildTree(items: FileMeta[]): TreeNode[] {
       }
       level = folder.children
     }
+    if (file.is_dir) continue
+    const name = parts[parts.length - 1] ?? file.path
     level.push({ kind: 'file', name, path: file.path, file })
   }
   return sortNodes(root)

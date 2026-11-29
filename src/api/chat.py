@@ -26,6 +26,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
+from pydantic import BaseModel
+from deepagents.middleware.summarization import SUMMARIZATION_EVENT_KEY
 
 from agent.config import (
     AGENT_TEAM_ENABLED,
@@ -39,16 +41,34 @@ from agent.config import (
     RUNTIME_MAX_ATTEMPTS,
     RUNTIME_NO_PROGRESS_LIMIT,
     RUNTIME_RETRY_ENABLED,
+    build_model,
+    context_limit_for,
+    get_summary_model,
+)
+from agent.context.budget import build_budget
+from agent.middlewares.context_compaction import (
+    force_compact_messages,
+    record_manual_compaction,
 )
 from agent.runtime import RunSupervisor, RuntimeNotice
 from agent.runtime.errors import classify
 from utils.log_context import bind_log_fields, clear_log_fields, new_run_id, new_trace_id
 from agent.project_context import (
+    current_project_optional,
     reset_project_context,
     reset_project_thread,
     set_project_context,
     set_project_thread,
 )
+from agent import privacy as privacy_guard
+from agent.message_meta_store import save_message_meta
+from agent.quick_options import (
+    QuickOptionsStreamFilter,
+    merge_options,
+    version_option,
+)
+from agent.tool_kind import classify_tool
+from agent.user_data import model_settings as user_model_settings
 from agent.schema import (
     ChatRequest,
     ChatResponse,
@@ -67,8 +87,10 @@ from agent.trajectory_store import (
 )
 from agent.tools.async_sandbox_tools import START_ASYNC_TASK_TOOL_NAME
 from api.agent_loader import agent_loader
+from api.agent_loader import _pick_state_node
 from api.agent_groups import router as agent_groups_router
 from api.agents import router as agents_router
+from api.asr import router as asr_router
 from api.async_tasks import extract_async_task_id
 from api.async_tasks import router as async_tasks_router
 from api.commands import router as commands_router
@@ -559,14 +581,24 @@ async def _resolve_group_id(
     return str((session or {}).get("group_id") or "").strip()
 
 
-async def _validated_binding(user_id: str, raw: Any) -> dict[str, list[str]] | None:
+async def _validated_binding(
+    user_id: str, raw: Any, thread_id: str = ""
+) -> dict[str, list[str]] | None:
     """归一化并校验命令绑定；不合法时整轮拒绝，不静默忽略。"""
     from agent.command_binding import normalize_binding, validate_binding
 
     binding = normalize_binding(raw)
     if binding is None:
         return None
-    problems = await validate_binding(user_id, binding)
+    project_root = None
+    if thread_id and (binding.get("skills") or binding.get("plugin_ids")):
+        try:
+            project = await agent_loader.resolve_project(user_id, thread_id)
+            if project.kind == "project" and project.root is not None:
+                project_root = project.root
+        except Exception:
+            project_root = None
+    problems = await validate_binding(user_id, binding, project_root=project_root)
     if problems:
         raise HTTPException(
             status_code=422,
@@ -594,7 +626,7 @@ async def _run_chat_turn(
         request.user_id, thread_id, getattr(request, "group_id", None)
     )
     binding = await _validated_binding(
-        request.user_id, getattr(request, "binding", None)
+        request.user_id, getattr(request, "binding", None), thread_id
     )
     agent = await agent_loader.get_agent_for_user(
         user_id=request.user_id,
@@ -1422,6 +1454,14 @@ async def _stream_response_unlocked(
     assistant_message_id: str | None = None
     # 经验命中标签只推一次：注入发生在首次模型调用前，首个 token 到达时即可读到。
     experience_marker_sent = False
+    # 快捷选项：关闭时不下发选项事件，但仍要过滤标记块，避免模型模仿历史
+    # 里的旧标记把原始 JSON 泄漏到气泡中。
+    quick_options_enabled = bool(
+        user_model_settings(request.user_id).get("quick_options_enabled", True)
+    )
+    quick_filter = QuickOptionsStreamFilter()
+    project_root = None
+    user_privacy_findings: list[Any] = []
 
     def _tool_event_id(tool_chunk: dict[str, Any], message_id: str) -> str:
         """为同一工具调用的多个分片分配稳定的前端展示 ID。"""
@@ -1442,6 +1482,35 @@ async def _stream_response_unlocked(
         if candidates:
             return candidates[0]
         return active_delegations[-1] if active_delegations else ""
+
+    def _answer_events(
+        text: str, message_id: str | None, source: str
+    ) -> list[dict[str, Any]]:
+        """记录主 Agent 可见正文，并按缓冲策略返回待下发事件。"""
+        if not text or message_id is None:
+            return []
+        answer_parts.append(text)
+        if not buffer_answer:
+            cleaned = strip_time_tags(text)
+            if not cleaned:
+                return []
+            return [
+                {
+                    "type": "token",
+                    "message_id": message_id,
+                    "content": cleaned,
+                    "source": source,
+                }
+            ]
+        answer_buffer.append(
+            {
+                "type": "token",
+                "message_id": message_id,
+                "content": text,
+                "source": source,
+            }
+        )
+        return []
 
     # 监督者与 run_id 必须在 try 之前就位：注册会话等前置步骤也可能失败，
     # 异常兜底需要它们来记录与收尾。
@@ -1480,6 +1549,16 @@ async def _stream_response_unlocked(
         project = await agent_loader.resolve_project(request.user_id, thread_id)
         project_token = set_project_context(project)
         thread_token = set_project_thread(thread_id)
+        project_root = project.root if project and project.root is not None else None
+        # 用户输入先扫一遍：命中后会在回答下方提示，避免用户把敏感信息发给不可信环境。
+        user_text = str(getattr(request, "message", "") or "")
+        if user_text:
+            try:
+                user_privacy_findings = privacy_guard.scan_with_project(
+                    user_text, project_root
+                )
+            except Exception:
+                logger.debug("用户输入隐私扫描失败", exc_info=True)
         agent_id = await _resolve_agent_id(
             request.user_id, thread_id, getattr(request, "agent_id", None)
         )
@@ -1623,6 +1702,8 @@ async def _stream_response_unlocked(
                         answer_parts.clear()
                         answer_buffer.clear()
                         assistant_message_id = None
+                        if quick_filter is not None:
+                            quick_filter.reset()
                     elif custom_event.get("type") == "pdc_verified":
                         # 自检通过：此刻才把缓冲正文渲染给前端。
                         for pending in _drain_buffer(answer_buffer):
@@ -1658,6 +1739,14 @@ async def _stream_response_unlocked(
             # 带工具调用的消息正文只是过程说明：先放行缓冲正文，再发工具卡片，
             # 保证气泡顺序与阅读顺序一致。
             if tool_chunks:
+                # 工具调用是明确边界：先放行快捷选项过滤器保留的尾部文本。
+                if quick_filter is not None:
+                    held = quick_filter.flush_holdback()
+                    if held:
+                        for event in _answer_events(
+                            held, assistant_message_id, source
+                        ):
+                            yield _create_sse_message(event)
                 for pending in _drain_buffer(answer_buffer):
                     yield _create_sse_message(pending)
             for tool_chunk in tool_chunks:
@@ -1669,10 +1758,15 @@ async def _stream_response_unlocked(
                 args = tool_chunk.get("args")
                 if tool_name and tool_call_id not in pending_tool_ids:
                     pending_tool_ids.add(tool_call_id)
+                    kind_info = classify_tool(tool_name, args)
                     start_event = {
                         "type": "tool_start",
                         "tool_call_id": tool_call_id,
                         "tool_name": tool_name,
+                        "tool_kind": kind_info.get("kind", "tool"),
+                        "tool_resource": kind_info.get("resource", ""),
+                        "server_id": kind_info.get("server_id", ""),
+                        "plugin_id": kind_info.get("plugin_id", ""),
                         "source": source,
                         "parent_tool_call_id": parent_tool_call_id,
                     }
@@ -1689,10 +1783,15 @@ async def _stream_response_unlocked(
 
                 if args:
                     args_text = _serialize_tool_args(args)
+                    kind_info = classify_tool(str(tool_name or ""), args)
                     args_event = {
                         "type": "tool_args",
                         "tool_call_id": tool_call_id,
                         "args": args_text,
+                        "tool_kind": kind_info.get("kind", "tool"),
+                        "tool_resource": kind_info.get("resource", ""),
+                        "server_id": kind_info.get("server_id", ""),
+                        "plugin_id": kind_info.get("plugin_id", ""),
                         "source": source,
                         "parent_tool_call_id": parent_tool_call_id,
                     }
@@ -1781,29 +1880,10 @@ async def _stream_response_unlocked(
                     }
                 )
                 continue
-            answer_parts.append(content)
-            if not buffer_answer:
-                # 自检关闭：不缓冲，逐 token 直接下发，恢复实时流式。
-                cleaned = strip_time_tags(content)
-                if cleaned:
-                    yield _create_sse_message(
-                        {
-                            "type": "token",
-                            "message_id": assistant_message_id,
-                            "content": cleaned,
-                            "source": source,
-                        }
-                    )
-                continue
-            # 正文先入缓冲，等自检结果或明确的工具调用信号再渲染。
-            answer_buffer.append(
-                {
-                    "type": "token",
-                    "message_id": assistant_message_id,
-                    "content": content,
-                    "source": source,
-                }
-            )
+            # 快捷选项标记在最终回答末尾：先过滤再记录/下发，避免标记出现在气泡里。
+            visible = quick_filter.feed(content) if quick_filter is not None else content
+            for event in _answer_events(visible, assistant_message_id, source):
+                yield _create_sse_message(event)
 
         # 只有图已结束并完成持久化后才开放人工恢复；同一中断会跨图冒泡，按 ID 去重。
         # 子图事件可能携带中间层 ID；恢复必须使用根图 checkpoint 中的最终 ID，
@@ -1852,6 +1932,17 @@ async def _stream_response_unlocked(
         # 兜底：未经自检（或自检被跳过）的正文在此统一放行，保证内容不丢。
         for pending in _drain_buffer(answer_buffer):
             yield _create_sse_message(pending)
+        # 快捷选项标记块收尾：放行标记前的剩余正文，并取出选项。
+        quick_options: list[str] = []
+        if quick_filter is not None:
+            quick_tail, quick_options = quick_filter.finish()
+            if quick_tail:
+                for event in _answer_events(quick_tail, assistant_message_id, "main"):
+                    yield _create_sse_message(event)
+                if buffer_answer:
+                    # PDCA 缓冲模式下，尾部文本进入缓冲后需要再放行一次。
+                    for pending in _drain_buffer(answer_buffer):
+                        yield _create_sse_message(pending)
         # Token 统计唯一数据源是 TokenUsageMiddleware 写入的 Store：
         # rounds 最后一条 = 本轮最终回答的消耗；session = 会话累计。
         usage_data = await agent_loader.get_thread_usage(request.user_id, thread_id)
@@ -1906,6 +1997,56 @@ async def _stream_response_unlocked(
                 )
             except Exception:
                 logger.warning("写入重试反馈失败", exc_info=True)
+        # 本轮附加信息：隐私风险提示 + 快捷选项。中断轮不生成，避免挂到错误的回答上。
+        if final_message_id and not pending_interrupts:
+            answer_text = strip_time_tags("".join(answer_parts))
+            privacy_summary: dict[str, Any] = {}
+            try:
+                findings = privacy_guard.scan_with_project(
+                    f"{user_text}\n{answer_text}"[:200000], project_root
+                )
+                privacy_summary = privacy_guard.summarize(findings)
+            except Exception:
+                logger.debug("回答隐私扫描失败", exc_info=True)
+            try:
+                extra_option = (
+                    version_option(project_root, user_text)
+                    if quick_options_enabled
+                    else None
+                )
+                quick_options = merge_options(quick_options, extra_option)
+            except Exception:
+                logger.debug("生成版本快捷选项失败", exc_info=True)
+            try:
+                store = await agent_loader.get_store()
+                await save_message_meta(
+                    store,
+                    user_id=request.user_id,
+                    thread_id=thread_id,
+                    message_id=final_message_id,
+                    privacy=privacy_summary or None,
+                    quick_options=quick_options or None,
+                )
+            except Exception:
+                logger.warning("写入消息附加元数据失败", exc_info=True)
+            if privacy_summary:
+                yield _create_sse_message(
+                    {
+                        "type": "privacy_alert",
+                        "thread_id": thread_id,
+                        "message_id": final_message_id,
+                        "privacy": privacy_summary,
+                    }
+                )
+            if quick_options_enabled and quick_options:
+                yield _create_sse_message(
+                    {
+                        "type": "quick_options",
+                        "thread_id": thread_id,
+                        "message_id": final_message_id,
+                        "options": quick_options,
+                    }
+                )
         # 任务流收尾：中断轮不收尾，等恢复后由后续请求补发 task_flow_end。
         if (
             isinstance(flow_state, dict)
@@ -1991,7 +2132,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     )
     # 命令绑定先校验：不合法时直接 422，不进入流式响应。
     binding = await _validated_binding(
-        request.user_id, getattr(request, "binding", None)
+        request.user_id, getattr(request, "binding", None), thread_id
     )
     # 任务流路由：命中则把流程规范注入用户消息，仍由主 Agent 图执行。
     flow_turn = await _prepare_flow_turn(request)
@@ -2183,6 +2324,140 @@ async def withdraw_chat(
         )
 
 
+class CompactChatRequest(BaseModel):
+    """手动压缩请求：会话中用户点击圆环卡片里的【压缩】按钮。"""
+
+    user_id: str = "anonymous"
+    username: str | None = None
+    agent_id: str | None = None
+
+
+@router.post("/chat/{thread_id}/compact")
+async def compact_chat(
+    thread_id: str, request: CompactChatRequest
+) -> dict[str, Any]:
+    """对当前会话强制执行一次上下文压缩。
+
+    与 Agent 主动调用的 ``compact_conversation`` 共用切点、锚点与摘要逻辑，
+    不做阈值判断（用户显式要求即压缩）。压缩结果写回 ``_summarization_event``，
+    下一次模型调用即使用新的摘要上下文。
+    """
+    user_id = effective_user_id(request.user_id)
+    username = request.username or user_id
+    await agent_loader.require_session(user_id, thread_id)
+    async with agent_loader.thread_operation(thread_id):
+        agent_id = await _resolve_agent_id(user_id, thread_id, request.agent_id)
+        group_id = await _resolve_group_id(user_id, thread_id)
+        agent = await agent_loader.get_agent_for_user(
+            user_id=user_id,
+            username=username,
+            thread_id=thread_id,
+            agent_id=agent_id,
+            group_id=group_id,
+        )
+        config = agent_loader.create_config(
+            thread_id=thread_id, user_id=user_id, username=username
+        )
+        state = await agent.aget_state(config)
+        values = dict(getattr(state, "values", {}) or {})
+        messages = list(values.get("messages") or [])
+        event = values.get(SUMMARIZATION_EVENT_KEY)
+        if not isinstance(event, dict):
+            event = None
+        if not messages:
+            return {"status": "skipped", "reason": "empty"}
+
+        try:
+            model_cfg = await agent_loader.effective_model(
+                user_id, agent_id, group_id
+            )
+            limit = int(model_cfg.get("context_limit") or context_limit_for(user_id))
+            summary_model = build_model(
+                model_cfg, role="summary", user_id=user_id
+            )
+        except Exception:  # noqa: BLE001 - 模型配置解析失败时回退全局配置
+            logger.warning("解析 Agent 模型配置失败，回退全局模型", exc_info=True)
+            limit = int(context_limit_for(user_id))
+            summary_model = get_summary_model(user_id)
+        budget = build_budget(limit)
+        try:
+            result = await force_compact_messages(
+                summary_model=summary_model,
+                messages=messages,
+                event=event,
+                budget=budget,
+            )
+        except Exception as exc:  # noqa: BLE001 - 摘要失败不破坏会话，返回可读错误
+            logger.warning("手动压缩失败：thread=%s", thread_id, exc_info=True)
+            return {"status": "error", "message": f"{type(exc).__name__}: {exc}"}
+
+        if result.get("status") != "done":
+            return dict(result)
+
+        try:
+            await agent.aupdate_state(
+                config,
+                {SUMMARIZATION_EVENT_KEY: result["event"]},
+            )
+        except Exception as exc:  # noqa: BLE001
+            # 首次会话或特殊图结构下 LangGraph 可能无法推断写入节点，再显式指定。
+            node = _pick_state_node(agent)
+            if node is None or "as_node" not in str(exc):
+                logger.exception("写回压缩事件失败：thread=%s", thread_id)
+                return {"status": "error", "message": f"写回压缩事件失败: {exc}"}
+            try:
+                await agent.aupdate_state(
+                    config,
+                    {SUMMARIZATION_EVENT_KEY: result["event"]},
+                    as_node=node,
+                )
+            except Exception as retry_exc:  # noqa: BLE001
+                logger.exception("写回压缩事件失败：thread=%s", thread_id)
+                return {
+                    "status": "error",
+                    "message": f"写回压缩事件失败: {retry_exc}",
+                }
+
+        store = await agent_loader.get_store()
+        events = await agent_loader.list_trajectory(user_id, thread_id)
+        run_id = str(events[-1].get("run_id") or "") if events else ""
+        # 手动计数的 before/after 只含消息本体；系统提示与工具 schema 的固定开销
+        # 仍存在，因此用「压缩前真实占用 - 释放量」折算压缩后的上下文占用。
+        usage_before = await agent_loader.get_thread_usage(user_id, thread_id)
+        previous_used = int(
+            (usage_before.get("session") or {}).get("context_used") or 0
+        )
+        saved = int(result.get("saved_tokens") or 0)
+        context_used_after = (
+            max(previous_used - saved, 0)
+            if previous_used > 0
+            else int(result.get("after_tokens") or 0)
+        )
+        await agent_loader.set_thread_context_used(
+            user_id, thread_id, context_used_after
+        )
+        recorded = await record_manual_compaction(
+            store,
+            user_id=user_id,
+            thread_id=thread_id,
+            run_id=run_id,
+            result=result,
+            budget=budget,
+            context_used_before=previous_used or None,
+            context_used_after=context_used_after,
+        )
+        return {
+            "status": "done",
+            "before_tokens": int(result.get("before_tokens") or 0),
+            "after_tokens": int(result.get("after_tokens") or 0),
+            "saved_tokens": saved,
+            "context_used": context_used_after,
+            "duration_ms": int(result.get("duration_ms") or 0),
+            "summary_preview": str(result.get("summary") or "")[:600],
+            "compaction_id": (recorded or {}).get("compaction_id", ""),
+        }
+
+
 app.include_router(router)
 app.include_router(agents_router)
 app.include_router(agent_groups_router)
@@ -2203,3 +2478,4 @@ app.include_router(projects_router)
 app.include_router(session_files_router)
 app.include_router(history_sessions_router)
 app.include_router(task_flow_router)
+app.include_router(asr_router)

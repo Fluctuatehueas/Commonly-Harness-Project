@@ -9,6 +9,7 @@ import { fetchSkills } from '@/api/skills'
 import { fetchMcpServers } from '@/api/mcp'
 import { fetchPlugins } from '@/api/plugins'
 import { fetchTaskFlows } from '@/api/taskflow'
+import { useChatStore } from '@/stores/chat'
 import {
   emptyBinding,
   type CommandCandidate,
@@ -183,6 +184,29 @@ export const useCommandsStore = defineStore('commands', () => {
     }
   }
 
+  /** 项目级技能/插件只对当前会话所属项目可见，控制台全局页不展示。 */
+  async function loadProjectResources(): Promise<{
+    skills: Array<{ name: string; title?: string; description?: string }>
+    plugins: Array<{ plugin_id: string; name?: string; version?: string; description?: string }>
+  }> {
+    const chat = useChatStore()
+    const threadId = chat.threadId || ''
+    if (!threadId) return { skills: [], plugins: [] }
+    try {
+      const res = await fetch(
+        `${API_BASE}/commands/project-resources?thread_id=${encodeURIComponent(threadId)}`,
+        { cache: 'no-store', signal: AbortSignal.timeout(8000) },
+      )
+      if (!res.ok) return { skills: [], plugins: [] }
+      return (await res.json()) as {
+        skills: Array<{ name: string; title?: string; description?: string }>
+        plugins: Array<{ plugin_id: string; name?: string; version?: string; description?: string }>
+      }
+    } catch {
+      return { skills: [], plugins: [] }
+    }
+  }
+
   async function loadCandidates(kind: string, force = false): Promise<CommandCandidate[]> {
     const cached = candidates.value[kind]
     if (!force && cached && Date.now() - cached.at < CANDIDATE_TTL) return cached.items
@@ -216,6 +240,17 @@ export const useCommandsStore = defineStore('commands', () => {
           status: item.source,
           enabled: item.enabled,
         }))
+        const project = await loadProjectResources()
+        for (const skill of project.skills) {
+          if (items.some((item) => item.value === skill.name)) continue
+          items.push({
+            value: skill.name,
+            label: skill.title || skill.name,
+            description: skill.description,
+            status: '项目',
+            enabled: true,
+          })
+        }
       } else if (kind === 'mcp') {
         const data = await fetchMcpServers({ page: 1, page_size: 100, enabled: true })
         items = data.items.map((item) => ({
@@ -234,6 +269,17 @@ export const useCommandsStore = defineStore('commands', () => {
           status: item.source,
           enabled: item.enabled,
         }))
+        const project = await loadProjectResources()
+        for (const plugin of project.plugins) {
+          if (items.some((item) => item.value === plugin.plugin_id)) continue
+          items.push({
+            value: plugin.plugin_id,
+            label: plugin.name || plugin.plugin_id,
+            description: plugin.description || `v${plugin.version || ''}`,
+            status: '项目',
+            enabled: true,
+          })
+        }
       } else if (kind === 'taskflows') {
         const data = await fetchTaskFlows(1, 100)
         items = data.items.map((item) => ({

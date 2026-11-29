@@ -25,6 +25,9 @@ python-multipart==0.0.32  # /context/upload 表单上传
 python-docx==1.2.0
 pypdf==6.21.2
 
+# 语音识别（阿里云 DashScope 实时 ASR）
+dashscope>=1.23.0
+
 # 数据库、配置和模型
 opensandbox==0.1.16
 psycopg[binary,pool]==3.3.5
@@ -32,3 +35,8 @@ pymysql==1.1.1
 pydantic==2.13.5
 python-dotenv==1.2.3
 PyYAML==6.0.3
+
+# gRPC 跨语言契约（C# SDK 方案 B，见 sdk/csharp）
+grpcio==1.81.1
+grpcio-tools==1.81.1
+protobuf==6.33.6

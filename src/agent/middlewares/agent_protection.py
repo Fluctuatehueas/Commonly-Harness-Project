@@ -32,18 +32,22 @@ def build_agent_protection_middleware(
     model_run_limit: int,
     tool_run_limit: int,
     enable_compaction_tool: bool = False,
+    context_limit: int | None = None,
 ) -> list[Any]:
     """创建一套摘要和循环保护中间件。
 
     自动摘要中间件与可选的 ``compact_conversation`` 工具共享同一摘要实例，
     因此手动和自动压缩会复用同一份状态和历史归档位置。调用次数只限制当前
     Agent run，避免长期会话因历史累计而失效。
+
+    ``context_limit`` 是本轮 Agent 解析后的有效窗口（Agent → 组 → 全局）。
+    必须透传：否则摘要中间件会按全局窗口计算水位，切换 Agent 后仍用旧窗口
+    判断“是否该压缩”，表现为界面已满却不压缩。
     """
-    # 压缩阈值按项目有效窗口计算，不再依赖模型 profile 的 1M 窗口。
     summarization = HarnessContextCompactionMiddleware(
         summary_model,
         backend,
-        budget=build_budget(),
+        budget=build_budget(context_limit),
     )
     middleware: list[Any] = [summarization]
     if enable_compaction_tool:

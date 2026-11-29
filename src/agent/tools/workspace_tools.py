@@ -51,8 +51,12 @@ def _resolve_target(target: str) -> tuple[Path | None, str | None]:
         return None, "目标路径不能包含 .. 或空字符"
     if text.startswith(("/", "\\")) or os.path.isabs(text):
         return None, "目标路径必须是项目内的相对路径，禁止绝对路径"
-    if PurePosixPath(text).parts[:1] and PurePosixPath(text).parts[0].lower() == MARKER_DIRNAME:
-        return None, ".commonharness 是系统保留目录，禁止写入"
+    parts = PurePosixPath(text).parts
+    if parts[:1] and parts[0].lower() == MARKER_DIRNAME:
+        # 项目级约定目录允许发布；project.json 与未知子目录仍拒绝。
+        allowed = {"limits", "preferences", "version", "skills", "plugins"}
+        if len(parts) < 2 or parts[1].lower() not in allowed:
+            return None, ".commonharness 只允许写入 limits / preferences / version / skills / plugins"
     project = current_project()
     if project.root is None:
         return None, "自由会话没有本机项目目录，文件保留在沙箱"

@@ -58,3 +58,36 @@ export async function withdrawLatestMessage(
   }
   return (await res.json()) as WithdrawResult
 }
+
+export interface CompactResult {
+  status: 'done' | 'skipped' | 'error'
+  reason?: string
+  message?: string
+  before_tokens?: number
+  after_tokens?: number
+  saved_tokens?: number
+  context_used?: number
+  duration_ms?: number
+  summary_preview?: string
+  compaction_id?: string
+}
+
+/** 强制压缩会话上下文：由聊天页圆环卡片的【压缩】按钮触发。 */
+export async function forceCompactSession(
+  threadId: string,
+  userId: string,
+  agentId?: string,
+): Promise<CompactResult> {
+  const res = await fetch(`${API_BASE}/chat/${threadId}/compact`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_id: userId, agent_id: agentId || undefined }),
+  })
+  const data = (await res.json().catch(() => ({}))) as CompactResult & {
+    detail?: string
+  }
+  if (!res.ok) {
+    throw new Error(data.detail || `压缩失败: HTTP ${res.status}`)
+  }
+  return data
+}

@@ -10,6 +10,7 @@ import {
   CopyDocument,
   Document,
   Link,
+  Microphone,
   Picture,
   Plus,
 } from '@element-plus/icons-vue'
@@ -29,6 +30,7 @@ import ProducedFilesCard from '@/components/chat/ProducedFilesCard.vue'
 import TrajectoryTree from '@/components/chat/TrajectoryTree.vue'
 import CurrentAgentPicker from '@/components/chat/CurrentAgentPicker.vue'
 import CommandComposer from '@/components/chat/CommandComposer.vue'
+import VoiceRecordingBar from '@/components/chat/VoiceRecordingBar.vue'
 import CommandTerminal from '@/components/chat/CommandTerminal.vue'
 import BindingBar, { type BindingChip } from '@/components/chat/BindingBar.vue'
 import { parseInput } from '@/commands/parser'
@@ -69,7 +71,8 @@ import { useAgentStore } from '@/stores/agents'
 import { avatarGradient, avatarInitial } from '@/components/myagent/avatar'
 import { formatContext } from '@/stores/models'
 import { fetchSandboxStatus, fetchFeedbackSettings, fetchGlobalModelSettings, type GlobalModelSettings } from '@/api/settings'
-import { withdrawLatestMessage, fetchSessionUsage, type SessionUsage } from '@/api/chat'
+import { withdrawLatestMessage, fetchSessionUsage, forceCompactSession, type SessionUsage } from '@/api/chat'
+import { SpeechSession } from '@/utils/speech'
 
 const chat = useChatStore()
 const display = useDisplayStore()
@@ -897,6 +900,8 @@ interface TurnView {
   scheduler: ChatMsg | null
   schedulers: ChatMsg[]
   final: ChatMsg | null
+  // 本轮任意消息上的隐私风险摘要；只在本轮回答下方展示
+  privacy: ChatMsg['privacy'] | null
   interrupt: ChatMsg | null
   notes: ChatMsg[]
   // 本轮终止原因提示，固定在最终回答下方
@@ -934,6 +939,11 @@ const turns = computed<TurnView[]>(() => {
       current.final = last
       current.process = current.process.slice(0, -1)
     }
+    // 隐私提示跟随命中的那一轮：优先最终回答，其次本轮过程消息。
+    current.privacy =
+      current.final?.privacy ||
+      current.process.find((msg) => Boolean(msg.privacy))?.privacy ||
+      null
     result.push(current)
     current = null
   }
@@ -949,6 +959,7 @@ const turns = computed<TurnView[]>(() => {
         scheduler: null,
         schedulers: [],
         final: null,
+        privacy: null,
         interrupt: null,
         notes: [],
         terminated: null,
@@ -965,6 +976,7 @@ const turns = computed<TurnView[]>(() => {
         scheduler: null,
         schedulers: [],
         final: null,
+        privacy: null,
         interrupt: null,
         notes: [],
         terminated: null,
@@ -1513,6 +1525,10 @@ function toggleWebSearch(value: boolean) {
   void settings.setWebSearch(value)
 }
 
+function toggleQuickOptions(value: boolean) {
+  void settings.setQuickOptions(value)
+}
+
 // ---------- 上下文窗口圆环 ----------
 const DONUT_CIRC = 2 * Math.PI * 15.5
 // 当前生效模型：Agent 独立配置 > 组模型 > 系统全局模型，与后端 resolve_model 一致。
@@ -1567,6 +1583,68 @@ const ctxTone = computed(() =>
 const ctxDash = computed(
   () => `${(ctxPct.value / 100) * DONUT_CIRC} ${DONUT_CIRC}`,
 )
+
+// ---------- 手动强制压缩 ----------
+const compactBusy = ref(false)
+
+/** 无条件补拉会话用量：手动压缩后上下文占用需要立即回落。 */
+async function refreshSessionUsage() {
+  if (!chat.threadId || chat.demoMode) return
+  try {
+    const usage = await fetchSessionUsage(chat.threadId, USER_ID)
+    if (usage) sessionUsageOverride.value = usage
+  } catch {
+    // 补拉失败时保留现有统计，下一轮回答会再次校正。
+  }
+}
+
+async function compactContext() {
+  const threadId = chat.threadId
+  if (!threadId || compactBusy.value) return
+  if (chat.sending) {
+    ElMessage.warning('当前回合仍在执行，请等回答结束后再压缩')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将把当前会话较早的上下文整理成摘要，只保留最近约 25% 的可用窗口。\n压缩后助手仍可回查摘要中的关键信息，但原始细节不会继续占用上下文。\n\n当前占用 ${formatExact(ctxUsed.value)} tok（${ctxPct.value}%），是否继续？`,
+      '强制压缩上下文',
+      {
+        confirmButtonText: '立即压缩',
+        cancelButtonText: '取消',
+        type: 'warning',
+      },
+    )
+  } catch {
+    return
+  }
+  compactBusy.value = true
+  try {
+    const result = await forceCompactSession(
+      threadId,
+      USER_ID,
+      chat.selectedAgentId,
+    )
+    if (result.status === 'done') {
+      ElMessage.success(
+        `压缩完成：释放 ${formatExact(result.saved_tokens || 0)} tok，当前上下文占用 ${formatExact(result.context_used || result.after_tokens || 0)} tok`,
+      )
+      await refreshSessionUsage()
+    } else if (result.status === 'skipped') {
+      ElMessage.info(
+        result.reason === 'empty'
+          ? '当前会话还没有可压缩的上下文'
+          : '当前上下文较短，无需压缩',
+      )
+    } else {
+      ElMessage.error(result.message || '压缩失败')
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '压缩失败')
+  } finally {
+    compactBusy.value = false
+  }
+}
 
 async function loadGlobalModel() {
   try {
@@ -1719,6 +1797,74 @@ function sendSuggestion(text: string) {
   draft.value = text
   void submit()
 }
+
+/** 快捷选项右侧按钮：只回填输入框，不立即发送。 */
+function fillComposer(text: string) {
+  draft.value = text
+  composerEl.value?.setValue(text)
+  void nextTick(() => composerEl.value?.focus())
+}
+
+// ---------- 语音识别 ----------
+const speech = new SpeechSession()
+const speechRecording = ref(false)
+const speechBusy = ref(false)
+// 停止录音后等待终稿的短暂阶段；此时显示“正在转写”，而不是一启动就显示。
+const speechStopping = ref(false)
+
+function applySpeechText(text: string) {
+  draft.value = text
+  composerEl.value?.setValue(text)
+}
+
+async function toggleSpeech() {
+  if (speechBusy.value) return
+  if (speechRecording.value) {
+    speechBusy.value = true
+    speechStopping.value = true
+    try {
+      const text = await speech.stop()
+      applySpeechText(text)
+    } finally {
+      speechBusy.value = false
+      speechStopping.value = false
+      speechRecording.value = false
+    }
+    return
+  }
+  speechBusy.value = true
+  try {
+    await speech.start({
+      onPartial: applySpeechText,
+      onFinal: applySpeechText,
+      onError: (message) => ElMessage.error(message),
+      onStateChange: (recording) => {
+        speechRecording.value = recording
+      },
+    })
+    if (!speechRecording.value) await speech.stop()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '语音识别启动失败')
+    speech.cancel()
+    speechRecording.value = false
+    speechStopping.value = false
+  } finally {
+    speechBusy.value = false
+  }
+}
+
+/** 右侧圆形按钮：录音中为停止录音，否则中止当前生成。 */
+function stopPrimary() {
+  if (speechRecording.value) {
+    void toggleSpeech()
+    return
+  }
+  chat.stop()
+}
+
+onBeforeUnmount(() => {
+  speech.cancel()
+})
 
 async function submit() {
   if (archivedActive.value) return
@@ -2269,6 +2415,35 @@ const runner = useCommandRunner({
                       <AppIcon name="refresh" :size="14" />
                     </button>
                   </div>
+                  <!-- 隐私风险提示：只挂在本轮，不跟随新对话；刷新后由历史元数据回填 -->
+                  <div v-if="turn.privacy" class="privacy-notice">
+                    <AppIcon name="shield" :size="12" />
+                    <span>{{ turn.privacy.message }}</span>
+                  </div>
+                  <!-- 每轮回答后的快捷选项：只保留最新一轮，旧轮自动隐藏 -->
+                  <div
+                    v-if="turn.final.quickOptions?.length && !turn.final.streaming && turnIndex === turns.length - 1"
+                    class="quick-options"
+                  >
+                    <button
+                      v-for="option in turn.final.quickOptions"
+                      :key="option"
+                      class="quick-option"
+                      type="button"
+                      :disabled="archivedActive || chat.sending"
+                      @click="sendSuggestion(option)"
+                    >
+                      <span class="quick-option-text">{{ option }}</span>
+                      <span
+                        class="quick-option-insert"
+                        title="加入输入框"
+                        role="button"
+                        @click.stop="fillComposer(option)"
+                      >
+                        <AppIcon name="edit" :size="11" />
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -2417,11 +2592,16 @@ const runner = useCommandRunner({
               </span>
             </div>
 
+            <VoiceRecordingBar
+              v-if="speechRecording || speechStopping"
+              :state="speechRecording ? 'recording' : 'transcribing'"
+            />
+
             <CommandComposer
               ref="composerEl"
               v-model="draft"
               :disabled="chat.sending || chat.compacting"
-              placeholder="输入消息，/ 唤起命令；Enter 发送"
+              :placeholder="speechRecording ? ' ' : '输入消息，/ 唤起命令；Enter 发送'"
               @submit="submit"
             />
 
@@ -2515,6 +2695,18 @@ const runner = useCommandRunner({
                         @update:model-value="(v: string | number | boolean) => toggleWebSearch(v === true)"
                       />
                     </label>
+                    <label class="composer-pop-row" :title="'关闭后不再要求模型生成快捷选项，后端也不再解析标记'">
+                      <span class="composer-pop-label">
+                        <AppIcon name="sparkles" :size="12" />
+                        快捷选项
+                      </span>
+                      <el-switch
+                        :model-value="settings.quickOptions"
+                        size="small"
+                        :disabled="settingsDisabled"
+                        @update:model-value="(v: string | number | boolean) => toggleQuickOptions(v === true)"
+                      />
+                    </label>
                   </div>
                 </Transition>
               </div>
@@ -2535,13 +2727,26 @@ const runner = useCommandRunner({
               </button>
 
               <span class="composer-spacer"></span>
-              <span class="composer-hint">Enter 发送</span>
+              <span v-if="!speechRecording" class="composer-hint">Enter 发送</span>
               <button
-                v-if="chat.sending"
-                class="composer-send is-stop"
+                class="composer-tool speech-tool"
+                :class="{ active: speechRecording }"
                 type="button"
-                title="中止"
-                @click="chat.stop()"
+                :disabled="chat.sending || chat.compacting || speechBusy"
+                :title="speechRecording ? '停止录音并转写' : '语音输入'"
+                @click="toggleSpeech"
+              >
+                <span v-if="speechBusy" class="attach-spin"></span>
+                <el-icon v-else><Microphone /></el-icon>
+              </button>
+              <button
+                v-if="chat.sending || speechRecording"
+                class="composer-send"
+                :class="speechRecording ? 'is-recording' : 'is-stop'"
+                type="button"
+                :disabled="speechBusy"
+                :title="speechRecording ? '停止并转写' : '中止'"
+                @click="stopPrimary"
               >
                 <span class="stop-square"></span>
               </button>
@@ -2550,7 +2755,7 @@ const runner = useCommandRunner({
                 class="composer-send"
                 type="button"
                 title="发送"
-                :disabled="(!draft.trim() && pendingFiles.length === 0) || uploading || chat.compacting"
+                :disabled="(!draft.trim() && pendingFiles.length === 0) || uploading || chat.compacting || speechBusy"
                 @click="submit"
               >
                 <el-icon><ArrowUpBold /></el-icon>
@@ -2587,7 +2792,6 @@ const runner = useCommandRunner({
                 v-if="ctxWindow > 0"
                 title="上下文窗口"
                 :code="ctxModelName || '未指定模型'"
-                :content="`模型 ${ctxModelName || '未知'}（${ctxModelSource}）；上下文上限 ${formatExact(ctxWindow)} tok · ${formatContext(ctxWindow)}。已占用 ${formatExact(ctxUsed)} tok（${ctxPct}%）。`"
                 :footer="
                   ctxTone === 'danger'
                     ? '接近上限，建议压缩'
@@ -2596,8 +2800,27 @@ const runner = useCommandRunner({
                       : '余量充足'
                 "
                 placement="top"
+                trigger="click"
+                :width="300"
               >
-                <div class="ctx-donut" :class="ctxTone">
+                <template #tip>
+                  <span class="ctx-tip-text">{{ `模型 ${ctxModelName || '未知'}（${ctxModelSource}）；上下文上限 ${formatExact(ctxWindow)} tok · ${formatContext(ctxWindow)}。已占用 ${formatExact(ctxUsed)} tok（${ctxPct}%）。` }}</span>
+                  <button
+                    class="ctx-compact-btn"
+                    type="button"
+                    :disabled="compactBusy || chat.sending || archivedActive"
+                    @click.stop="compactContext"
+                  >
+                    <span class="ccb-scan" aria-hidden="true"></span>
+                    <span class="ccb-label">
+                      {{ compactBusy ? '压缩中…' : '强制压缩上下文' }}
+                    </span>
+                    <span class="ccb-sub">
+                      {{ compactBusy ? '正在生成摘要，请稍候' : `当前占用 ${ctxPct}% · 点击释放空间` }}
+                    </span>
+                  </button>
+                </template>
+                <div class="ctx-donut" :class="ctxTone" role="button" tabindex="0">
                   <svg viewBox="0 0 36 36" aria-hidden="true">
                     <circle class="donut-track" cx="18" cy="18" r="15.5" />
                     <circle
@@ -3171,6 +3394,118 @@ const runner = useCommandRunner({
   color: var(--accent-cyan);
 }
 
+/* 隐私风险提示：回答下方的一行温和提醒，不阻断对话 */
+.privacy-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 186, 92, 0.34);
+  border-radius: 8px;
+  background: rgba(255, 186, 92, 0.08);
+  color: #ffcf8a;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+/* 快捷选项：紧凑胶囊，点击发送；右侧小按钮回填输入框 */
+.quick-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.quick-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--bg-card);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.quick-option:hover:not(:disabled) {
+  border-color: rgba(53, 224, 255, 0.45);
+  color: var(--text-1);
+  background: rgba(53, 224, 255, 0.06);
+}
+
+.quick-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.quick-option-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-option-insert {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--text-3);
+}
+
+.quick-option-insert:hover {
+  color: var(--accent-cyan);
+  background: var(--bg-hover);
+}
+
+/* 语音输入：录音中的麦克风与停止键，风格对齐 ChatGPT */
+.speech-tool.active {
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.38);
+  background: rgba(255, 255, 255, 0.14);
+  animation: microphone-ring 1.8s ease-out infinite;
+}
+
+@keyframes microphone-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.28);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(255, 255, 255, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0);
+  }
+}
+
+.composer-send.is-recording {
+  color: #0b0f14;
+  background: #f5f7fa;
+  box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.35);
+  animation: recording-send-pulse 1.8s ease-out infinite;
+}
+
+.composer-send.is-recording:hover {
+  background: #ffffff;
+}
+
+@keyframes recording-send-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.32);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(255, 255, 255, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0);
+  }
+}
+
 /* 最终回答下方：复制 / 赞同 / 不赞同 / 重试 的纯图标按钮 */
 .meta-icon {
   display: inline-flex;
@@ -3278,7 +3613,7 @@ const runner = useCommandRunner({
   width: 34px;
   height: 34px;
   flex: none;
-  cursor: help;
+  cursor: pointer;
 }
 
 .ctx-donut svg {
@@ -3320,6 +3655,98 @@ const runner = useCommandRunner({
 
 .ctx-donut.danger .donut-label {
   color: var(--danger);
+}
+
+/* 圆环全息卡片内的强制压缩按钮：内容被 teleport，样式必须全局生效。 */
+:global(.ctx-tip-text) {
+  display: block;
+  margin-bottom: 9px;
+}
+
+:global(.ctx-compact-btn) {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  margin-top: 2px;
+  padding: 8px 12px 7px;
+  overflow: hidden;
+  text-align: left;
+  color: #eafcff;
+  border: 1px solid rgba(55, 208, 196, 0.65);
+  border-radius: 9px 2px 9px 2px;
+  background:
+    repeating-linear-gradient(
+      118deg,
+      rgba(160, 240, 255, 0.07) 0 1px,
+      transparent 1px 6px
+    ),
+    linear-gradient(135deg, rgba(12, 52, 66, 0.96), rgba(6, 20, 34, 0.98));
+  box-shadow:
+    inset 0 0 18px rgba(55, 208, 196, 0.18),
+    0 0 14px rgba(55, 208, 196, 0.18);
+  cursor: pointer;
+  transition: box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+:global(.ctx-compact-btn:hover:not(:disabled)) {
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 0 24px rgba(55, 208, 196, 0.26),
+    0 0 20px rgba(55, 208, 196, 0.32);
+}
+
+:global(.ctx-compact-btn:active:not(:disabled)) {
+  transform: translateY(0);
+}
+
+:global(.ctx-compact-btn:disabled) {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+:global(.ctx-compact-btn .ccb-label) {
+  position: relative;
+  z-index: 1;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #dffaff;
+}
+
+:global(.ctx-compact-btn .ccb-sub) {
+  position: relative;
+  z-index: 1;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  color: rgba(160, 240, 255, 0.7);
+}
+
+:global(.ctx-compact-btn .ccb-scan) {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 20%,
+    rgba(160, 240, 255, 0.22) 48%,
+    transparent 72%
+  );
+  transform: translateX(-120%);
+  animation: ctx-compact-scan 2.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes ctx-compact-scan {
+  0%,
+  55% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(120%);
+  }
 }
 
 .ai-bubble {

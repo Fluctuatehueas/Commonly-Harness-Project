@@ -12,6 +12,8 @@ export interface FileMeta {
   size: number
   modified_at: string | null
   origin: FileOrigin
+  // 空目录也会返回，用于展示 .commonharness 这类约定目录
+  is_dir?: boolean
 }
 
 interface FileListPayload {
@@ -67,6 +69,7 @@ const TEMP_FILES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini'])
 
 /** 过滤临时文件与缓存产物，只保留对用户有价值的文件。 */
 export function isUsefulArtifact(file: FileMeta): boolean {
+  if (file.is_dir) return false
   const parts = file.path.split('/').filter(Boolean)
   if (!parts.length) return false
   const dirs = parts.slice(0, -1)

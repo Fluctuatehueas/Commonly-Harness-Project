@@ -180,6 +180,8 @@ def create_marker(
             )
         state, detail = marker_state(root, project_id)
         if state == "ok" and not overwrite:
+            # 旧项目补齐 limits / preferences / version / skills / plugins。
+            _ensure_project_layout(root)
             return
         if state == "conflict" and not overwrite:
             raise ProjectPathError("marker_conflict", detail)
@@ -233,6 +235,17 @@ def create_marker(
             "若后端运行在文件系统沙箱或受控目录中，请从普通终端启动服务，"
             "或选择有写权限的目录。",
         ) from error
+    _ensure_project_layout(root)
+
+
+def _ensure_project_layout(root: Path) -> None:
+    """创建项目级约定目录；失败只告警，不影响标记本身。"""
+    try:
+        from agent.project_files import ensure_project_layout
+
+        ensure_project_layout(root)
+    except Exception:
+        logger.warning("创建 .commonharness 子目录失败：%s", root, exc_info=True)
 
 
 def remove_marker(root: Path) -> None:

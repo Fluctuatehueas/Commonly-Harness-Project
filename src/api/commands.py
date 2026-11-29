@@ -8,10 +8,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from agent.identity import current_user_id
+from agent.project_files import list_project_plugins, list_project_skills
 from commands import registry
 from commands.schema import CommandContext, CommandError
 from commands.service import execute
@@ -31,6 +32,33 @@ class ExecuteRequest(BaseModel):
 async def command_catalog() -> dict[str, Any]:
     """返回当前宿主支持的命令目录（前端缓存 5 分钟）。"""
     return {"version": 1, "commands": registry.catalog(visible_only=True)}
+
+
+@router.get("/project-resources")
+async def project_resources(
+    thread_id: str = Query("", max_length=128),
+) -> dict[str, Any]:
+    """返回当前会话所属项目的项目级技能与插件。
+
+    只给命令补全使用；控制台的全局技能/插件管理页不读取这里。
+    """
+    if not thread_id:
+        return {"project_id": "", "project_name": "", "skills": [], "plugins": []}
+    from api.agent_loader import agent_loader
+
+    user_id = current_user_id()
+    try:
+        project = await agent_loader.resolve_project(user_id, thread_id)
+    except Exception:
+        return {"project_id": "", "project_name": "", "skills": [], "plugins": []}
+    if project.kind != "project" or project.root is None:
+        return {"project_id": "", "project_name": "", "skills": [], "plugins": []}
+    return {
+        "project_id": project.id,
+        "project_name": project.name,
+        "skills": list_project_skills(project.root),
+        "plugins": list_project_plugins(project.root),
+    }
 
 
 @router.post("/execute")

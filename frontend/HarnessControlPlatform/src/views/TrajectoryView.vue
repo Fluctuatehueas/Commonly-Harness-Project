@@ -14,10 +14,20 @@ import {
   type TrajectoryRun,
 } from '@/api/trajectory'
 import { fetchExperiences, type ExperienceRecord } from '@/api/evolution'
+import { fetchSessionUsage } from '@/api/chat'
 import { USER_ID, useSessionStore } from '@/stores/sessions'
+import { useAgentStore } from '@/stores/agents'
+import { avatarGradient, avatarInitial } from '@/components/myagent/avatar'
+import {
+  fetchContextSettings,
+  fetchGlobalModelSettings,
+  type ContextSettings,
+  type GlobalModelSettings,
+} from '@/api/settings'
 
 const route = useRoute()
 const sessions = useSessionStore()
+const agents = useAgentStore()
 
 type ActiveTab = 'trajectory' | 'context' | 'experience'
 
@@ -128,6 +138,98 @@ const summary = computed(() => {
 const selectedEvent = computed(
   () => events.value.find((event) => event.id === selectedEventId.value) || null,
 )
+
+// ---------- 当前会话生效的 Agent 与模型窗口 ----------
+// 与对话页同一口径：会话最后选择的 Agent（本地记忆优先）> 会话绑定 > 默认。
+// 上下文窗口按 Agent → 组 → 系统全局解析，切换 Agent 后图表立即跟随。
+const boundSession = computed(
+  () => sessions.sessions.find((item) => item.thread_id === threadId.value) || null,
+)
+const currentAgentId = computed(
+  () =>
+    sessions.lastAgent(threadId.value) ||
+    boundSession.value?.agent_id ||
+    agents.defaultAgentId ||
+    'default',
+)
+const currentAgentProfile = computed(() => agents.byId(currentAgentId.value) || null)
+const currentGroup = computed(
+  () =>
+    agents.groups.find(
+      (group) => group.group_id === (boundSession.value?.group_id || ''),
+    ) || null,
+)
+const globalModel = ref<GlobalModelSettings | null>(null)
+const contextSettings = ref<ContextSettings | null>(null)
+const agentModel = computed(() => currentAgentProfile.value?.model || null)
+const groupModel = computed(() => currentGroup.value?.model || null)
+const currentModelName = computed(
+  () =>
+    agentModel.value?.model_name ||
+    groupModel.value?.model_name ||
+    globalModel.value?.model_name ||
+    '',
+)
+const currentModelSource = computed(() => {
+  if (agentModel.value?.model_name || agentModel.value?.context_limit) {
+    return 'Agent 独立配置'
+  }
+  if (groupModel.value?.model_name || groupModel.value?.context_limit) {
+    return `组模型 · ${currentGroup.value?.name || currentGroup.value?.group_id || ''}`.trim()
+  }
+  return '系统全局'
+})
+const currentContextLimit = computed(() =>
+  Number(
+    agentModel.value?.context_limit ||
+      groupModel.value?.context_limit ||
+      globalModel.value?.context_limit ||
+      0,
+  ),
+)
+const currentAgentCard = computed(() => {
+  const profile = currentAgentProfile.value
+  const name = profile?.name || '默认智能体'
+  return {
+    id: currentAgentId.value,
+    name,
+    roleTitle: profile?.role_title || '',
+    initial: avatarInitial(name, profile?.avatar || ''),
+    gradient: avatarGradient(currentAgentId.value),
+    modelName: currentModelName.value,
+    modelSource: currentModelSource.value,
+    contextLimit: currentContextLimit.value,
+  }
+})
+
+async function loadModelContext() {
+  try {
+    globalModel.value = await fetchGlobalModelSettings()
+  } catch {
+    globalModel.value = null
+  }
+  try {
+    contextSettings.value = await fetchContextSettings()
+  } catch {
+    contextSettings.value = null
+  }
+}
+
+// 会话当前真实占用：与聊天页圆环同源（模型返回的 usage.input）。
+// 轨迹历史点可能来自旧口径，单独画一条「当前占用」参考线避免两端看起来矛盾。
+const currentUsed = ref(0)
+async function loadCurrentUsage() {
+  if (!threadId.value) {
+    currentUsed.value = 0
+    return
+  }
+  try {
+    const usage = await fetchSessionUsage(threadId.value, USER_ID)
+    currentUsed.value = Number(usage?.context_used ?? usage?.input ?? 0)
+  } catch {
+    currentUsed.value = 0
+  }
+}
 
 // 过程日志按页展示，避免轨迹很多时整页被无限拉长
 const LOG_PAGE_SIZE = 20
@@ -289,6 +391,7 @@ function eventRunLabel(event: TrajectoryEvent): string {
 async function load() {
   if (!threadId.value) {
     runs.value = []
+    currentUsed.value = 0
     return
   }
   loading.value = true
@@ -296,6 +399,8 @@ async function load() {
   try {
     const data = await fetchTrajectory(threadId.value, USER_ID)
     runs.value = data.runs
+    // 汇总口径与聊天页圆环保持一致，不依赖轨迹历史事件。
+    void loadCurrentUsage()
     if (
       selectedRunId.value &&
       !data.runs.some((run) => run.run_id === selectedRunId.value)
@@ -344,6 +449,10 @@ watch(threadId, () => {
 
 onMounted(async () => {
   await sessions.refresh()
+  // Agent 档案与组用于解析当前会话的模型窗口；失败不阻塞轨迹加载。
+  void agents.load()
+  void agents.loadGroups()
+  void loadModelContext()
   const queryThread = String(route.query.thread || '')
   threadId.value =
     queryThread || sessions.activeThreadId || sessions.sessions[0]?.thread_id || ''
@@ -476,7 +585,16 @@ onBeforeUnmount(() => {
           <h3>还没有可查看的会话</h3>
           <p>先在对话页发送一条消息，再回到这里查看上下文占用与压缩记录。</p>
         </div>
-        <ContextTimeline v-else :runs="activeRuns" :selected-run-id="selectedRunId" />
+        <ContextTimeline
+          v-else
+          :runs="activeRuns"
+          :selected-run-id="selectedRunId"
+          :context-window="currentContextLimit"
+          :current-used="selectedRunId ? 0 : currentUsed"
+          :soft-ratio="contextSettings?.trigger"
+          :hard-ratio="contextSettings?.hard"
+          :agent="currentAgentCard"
+        />
       </template>
 
       <p v-if="activeTab === 'trajectory' && error" class="error-note">{{ error }}</p>

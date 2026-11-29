@@ -29,6 +29,7 @@ from deepagents.middleware.summarization import (
     SummarizationMiddleware,
     SummarizationToolMiddleware,
 )
+from deepagents.backends import StateBackend
 from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain.agents.middleware.types import ExtendedModelResponse
 from langchain_core.messages import HumanMessage
@@ -1055,7 +1056,188 @@ class HarnessCompactionToolMiddleware(SummarizationToolMiddleware):
         return result
 
 
+async def force_compact_messages(
+    *,
+    summary_model: Any,
+    messages: list[Any],
+    event: dict[str, Any] | None,
+    budget: ContextBudget,
+    control_anchors: list[str] | None = None,
+) -> dict[str, Any]:
+    """对一段会话历史强制执行一次压缩。
+
+    与 ``compact_conversation`` 工具共用切点、锚点与摘要逻辑，但不依赖
+    LangGraph 运行时，供聊天页「手动压缩」按钮直接调用。返回的新事件由
+    调用方写回 ``_summarization_event``；本函数不读写 Store。
+    """
+    if not messages:
+        return {"status": "skipped", "reason": "empty"}
+
+    middleware = HarnessContextCompactionMiddleware(
+        summary_model,
+        StateBackend(),
+        budget=budget,
+    )
+    effective = middleware._apply_event_to_messages(messages, event)
+    if len(effective) <= 1:
+        return {"status": "skipped", "reason": "too_short"}
+
+    cutoff = middleware._determine_cutoff_index(effective)
+    if cutoff <= 0:
+        return {"status": "skipped", "reason": "too_short"}
+
+    to_summarize, preserved = middleware._partition_messages(effective, cutoff)
+    anchors = extract_anchors(effective, extra=control_anchors or [])
+    before = middleware._count_tokens(effective, None, None)
+    started = _now()
+    started_mono = time.monotonic()
+
+    token_handle = _CURRENT_ANCHORS.set(anchors)
+    try:
+        summary = await middleware._acreate_summary(to_summarize)
+    finally:
+        _CURRENT_ANCHORS.reset(token_handle)
+
+    summary_message = middleware._build_new_messages_with_path(summary, None)[0]
+    state_cutoff = middleware._compute_state_cutoff(event, cutoff)
+    if 0 <= state_cutoff < len(messages):
+        state_cutoff = _nearest_safe_cutoff(messages, state_cutoff)
+    summary_tokens = middleware._count_tokens([summary_message], None, None)
+    after = middleware._count_tokens([summary_message, *preserved], None, None)
+    duration_ms = int((time.monotonic() - started_mono) * 1000)
+
+    return {
+        "status": "done",
+        "event": {
+            "cutoff_index": state_cutoff,
+            "summary_message": summary_message,
+            "file_path": None,
+        },
+        "before_tokens": before,
+        "after_tokens": after,
+        "saved_tokens": max(before - after, 0),
+        "summary": summary,
+        "summary_tokens": summary_tokens,
+        "anchors": anchors,
+        "cutoff": state_cutoff,
+        "messages_before": len(effective),
+        "messages_after": len(preserved) + 1,
+        "started": started,
+        "duration_ms": duration_ms,
+    }
+
+
+async def record_manual_compaction(
+    store: Any,
+    *,
+    user_id: str,
+    thread_id: str,
+    run_id: str,
+    result: dict[str, Any],
+    budget: ContextBudget,
+    context_used_before: int | None = None,
+    context_used_after: int | None = None,
+) -> dict[str, Any] | None:
+    """把一次手动压缩写成轨迹事件，供上下文时间线与压缩列表展示。"""
+    if (
+        result.get("status") != "done"
+        or not user_id
+        or not thread_id
+        or not run_id
+    ):
+        return None
+
+    summary = str(result.get("summary") or "")
+    anchors = list(result.get("anchors") or [])
+    before = int(result.get("before_tokens") or 0)
+    after = int(result.get("after_tokens") or 0)
+    # 时间线使用包含系统提示/工具 schema 的口径；缺省才退回消息本体。
+    context_before = (
+        int(context_used_before) if context_used_before is not None else before
+    )
+    context_after = (
+        int(context_used_after) if context_used_after is not None else after
+    )
+    duration_ms = int(result.get("duration_ms") or 0)
+    started = result.get("started") or _now()
+    compaction_id = f"cp-manual-{int(started.timestamp())}"
+    evaluation = (
+        evaluate_compaction(
+            anchors=anchors,
+            summary=summary,
+            before_tokens=before,
+            after_tokens=after,
+            summary_tokens=int(result.get("summary_tokens") or 0),
+            trigger_type="manual",
+            deferred=0,
+            duration_ms=duration_ms,
+        )
+        if CONTEXT_COMPACT_EVAL_ENABLED
+        else {"status": "skipped"}
+    )
+    event = {
+        "id": f"{compaction_id}:evt",
+        "run_id": run_id,
+        "type": "compaction",
+        "label": "手动压缩",
+        "status": "done",
+        "start": _iso(started),
+        "end": _iso(_now()),
+        "duration_ms": duration_ms,
+        "context": {
+            "used_tokens": context_after,
+            "limit": budget.window,
+            "pct": round(context_after / budget.window, 4)
+            if budget.window
+            else 0.0,
+        },
+        "compaction_id": compaction_id,
+        "budget": _budget_payload(budget),
+        "trigger": {
+            "type": "manual",
+            "used_tokens": context_before,
+            "limit": budget.usable,
+            "pct": round(context_before / budget.usable, 4)
+            if budget.usable
+            else 0.0,
+            "signals": {},
+        },
+        "scope": {
+            "cutoff_index": int(result.get("cutoff") or 0),
+            "messages_before": int(result.get("messages_before") or 0),
+            "messages_after": int(result.get("messages_after") or 0),
+            "layers": ["history"],
+        },
+        "compaction_result": {
+            "before_tokens": context_before,
+            "after_tokens": context_after,
+            "saved_tokens": max(context_before - context_after, 0),
+            "summary_tokens": int(result.get("summary_tokens") or 0),
+            "summary_preview": truncate_text(summary, 600),
+            "history_file": "",
+            "anchors_total": len(anchors),
+        },
+        "evaluation": evaluation,
+        "schema_version": "1.0",
+    }
+    event["integrity"] = _event_integrity(event)
+    try:
+        await append_trajectory_event(
+            store,
+            user_id=user_id,
+            thread_id=thread_id,
+            event=event,
+        )
+    except Exception:
+        logger.warning("写入手动压缩轨迹失败", exc_info=True)
+        return None
+    return event
+
+
 __all__ = [
     "HarnessContextCompactionMiddleware",
     "HarnessCompactionToolMiddleware",
+    "force_compact_messages",
+    "record_manual_compaction",
 ]
+

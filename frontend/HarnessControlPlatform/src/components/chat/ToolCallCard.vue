@@ -2,6 +2,7 @@
 // 工具/技能/委派 调用卡片
 import { computed, ref, watch } from 'vue'
 import AppIcon from '@/components/console/AppIcon.vue'
+import HoverDetailCard from '@/components/console/HoverDetailCard.vue'
 import type { ChatMsg } from '@/stores/chat'
 import { useDisplayStore } from '@/stores/display'
 
@@ -22,14 +23,37 @@ watch(
 )
 
 const categoryLabel = computed(
-  () => ({ tool: '工具', skill: '技能', delegation: '委派' })[props.msg.category || 'tool'],
+  () =>
+    ({ tool: '工具', skill: '技能', delegation: '委派', mcp: 'MCP', plugin: '插件' })[
+      props.msg.category || 'tool'
+    ],
 )
 const categoryIcon = computed(
-  () => ({ tool: 'wrench', skill: 'sparkles', delegation: 'bot' })[props.msg.category || 'tool'] as 'wrench' | 'sparkles' | 'bot',
+  () =>
+    ({
+      tool: 'wrench',
+      skill: 'sparkles',
+      delegation: 'bot',
+      mcp: 'server',
+      plugin: 'plug',
+    })[props.msg.category || 'tool'] as 'wrench' | 'sparkles' | 'bot' | 'server' | 'plug',
+)
+// 资源名：技能名 / MCP 服务名 / 插件工具名；没有时退回工具名。
+const displayName = computed(
+  () => props.msg.toolResource || props.msg.toolName || 'tool',
 )
 const statusLabel = computed(
   () => ({ calling: '调用中', done: '完成', error: '失败' })[props.msg.status || 'calling'],
 )
+// 技能 / MCP / 插件：展开时复用悬停详情卡展示来源与资源信息。
+const isResourceCall = computed(() =>
+  ['skill', 'mcp', 'plugin'].includes(props.msg.category || ''),
+)
+const resourceMeta = computed(() => [
+  { label: '来源', value: categoryLabel.value },
+  { label: '资源', value: displayName.value },
+  { label: '工具', value: props.msg.toolName || '' },
+])
 
 function pretty(raw?: string) {
   if (!raw) return ''
@@ -46,7 +70,10 @@ function pretty(raw?: string) {
     <button class="head" type="button" @click="expanded = !expanded">
       <span class="cat-icon"><AppIcon :name="categoryIcon" :size="13" /></span>
       <span class="badge">{{ categoryLabel }}</span>
-      <code class="name">{{ props.msg.toolName }}</code>
+      <code class="name">{{ displayName }}</code>
+      <span v-if="props.msg.toolResource && props.msg.toolResource !== props.msg.toolName" class="tool-name">
+        {{ props.msg.toolName }}
+      </span>
       <span v-if="props.msg.subagentName" class="subagent">→ {{ props.msg.subagentName }}</span>
       <span class="status" :class="props.msg.status">
         <i class="dot"></i>{{ statusLabel }}
@@ -55,6 +82,14 @@ function pretty(raw?: string) {
     </button>
 
     <div v-if="expanded" class="body">
+      <HoverDetailCard
+        v-if="isResourceCall"
+        :title="displayName"
+        :subtitle="categoryLabel"
+        :icon="categoryIcon"
+        :tags="[categoryLabel]"
+        :meta="resourceMeta"
+      />
       <template v-if="props.msg.args">
         <div class="label">参数</div>
         <pre>{{ pretty(props.msg.args) }}</pre>
@@ -87,6 +122,14 @@ function pretty(raw?: string) {
 
 .tool-card.delegation {
   border-color: rgba(143, 123, 255, 0.32);
+}
+
+.tool-card.mcp {
+  border-color: rgba(79, 140, 255, 0.34);
+}
+
+.tool-card.plugin {
+  border-color: rgba(255, 186, 92, 0.34);
 }
 
 .head {
@@ -122,6 +165,25 @@ function pretty(raw?: string) {
   background: rgba(143, 123, 255, 0.12);
 }
 
+.mcp .cat-icon {
+  color: #7fb0ff;
+  background: rgba(79, 140, 255, 0.12);
+}
+
+.plugin .cat-icon {
+  color: #ffba5c;
+  background: rgba(255, 186, 92, 0.12);
+}
+
+.tool-name {
+  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .badge {
   padding: 1.5px 7px;
   font-size: 10px;
@@ -139,6 +201,16 @@ function pretty(raw?: string) {
 .delegation .badge {
   color: #b3a4ff;
   border-color: rgba(143, 123, 255, 0.4);
+}
+
+.mcp .badge {
+  color: #7fb0ff;
+  border-color: rgba(79, 140, 255, 0.4);
+}
+
+.plugin .badge {
+  color: #ffba5c;
+  border-color: rgba(255, 186, 92, 0.4);
 }
 
 .name {

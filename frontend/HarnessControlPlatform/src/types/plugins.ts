@@ -7,6 +7,7 @@ export type PluginSource =
   | 'private'
   | 'local'
   | 'public'
+  | 'market'
   | 'dsh'
   | 'remote'
   | 'project'
@@ -178,4 +179,67 @@ export interface PluginInstallPayload {
 export interface PluginStartInstallResult {
   job_id: string
   job: PluginJob | null
+}
+
+// ---------- 市场发布 ----------
+
+export interface PluginPublishDraft {
+  plugin_id: string
+  name: string
+  version: string
+  description: string
+  author: PluginAuthor
+  license: string
+  tags: string[]
+  capabilities: string[]
+  permissions: string[]
+  runtime: PluginMarketItem['runtime']
+  transport: PluginMarketItem['transport']
+  harnessVersion: { min?: string; max?: string }
+  configSchema?: Record<string, unknown>
+  changelog?: unknown[]
+}
+
+export interface PluginPublishInspect {
+  draft: PluginPublishDraft
+  manifest: Record<string, unknown>
+  sha256: string
+  size_bytes: number
+  scan: Record<string, unknown>
+}
+
+export interface PluginPublishRow {
+  plugin_id: string
+  version: string
+  name: string
+  description: string
+  author: PluginAuthor
+  tags: string[]
+  capabilities: string[]
+  permissions: string[]
+  license: string
+  harness_version: { min?: string; max?: string }
+  runtime_kind: string
+  transport_kind: string
+  manifest: Record<string, unknown>
+  package_path: string
+  package_path_abs: string
+  sha256: string
+  size_bytes: number
+  status: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface PluginPublishMetadata {
+  name?: string
+  description?: string
+  author_name?: string
+  author_homepage?: string
+  license?: string
+  tags?: string[]
+  capabilities?: string[]
+  permissions?: string[]
+  harness_min?: string
+  harness_max?: string
 }

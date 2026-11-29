@@ -12,9 +12,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import shutil
 import socket
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -27,6 +30,8 @@ from api.identity import effective_user_id
 from utils.integrity import integrity_hint, is_low_integrity, process_integrity
 from utils.runtime_probe import detect_local_environment
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -74,6 +79,7 @@ class ModelSettingsUpdate(BaseModel):
 
     thinking_enabled: bool | None = None
     web_search_enabled: bool | None = None
+    quick_options_enabled: bool | None = None
 
 
 class GlobalModelSettingsUpdate(BaseModel):
@@ -182,6 +188,8 @@ async def update_model_settings(
         patch["thinking_enabled"] = bool(body.thinking_enabled)
     if body.web_search_enabled is not None:
         patch["web_search_enabled"] = bool(body.web_search_enabled)
+    if body.quick_options_enabled is not None:
+        patch["quick_options_enabled"] = bool(body.quick_options_enabled)
     if not patch:
         raise HTTPException(status_code=422, detail="没有需要更新的字段")
 
@@ -403,6 +411,90 @@ async def get_sandbox_settings(
             **user_data.user_paths(uid),
         },
     }
+
+
+class PluginRootUpdate(BaseModel):
+    """插件安装根目录修改请求。"""
+
+    path: str = Field(..., min_length=1, max_length=500)
+
+
+@router.get("/settings/storage/plugin-root")
+async def get_plugin_root() -> dict[str, Any]:
+    """返回插件安装根、用户目录与市场仓库位置。"""
+    return {
+        "plugins_root": str(agent_config.PLUGIN_ROOT),
+        "users_root": str(agent_config.PLUGIN_USERS_ROOT),
+        "market_root": str(agent_config.PLUGIN_MARKET_ROOT),
+    }
+
+
+@router.put("/settings/storage/plugin-root")
+async def update_plugin_root(body: PluginRootUpdate) -> dict[str, Any]:
+    """切换插件安装根目录：停进程 → 移动旧数据 → 切指针 → 重建 Agent。"""
+    new_root = Path(body.path).expanduser()
+    if not new_root.is_absolute():
+        raise HTTPException(status_code=422, detail="插件根目录必须是绝对路径")
+    new_root = new_root.resolve()
+    old_root = Path(agent_config.PLUGIN_ROOT).resolve()
+    if new_root == old_root:
+        return {"ok": True, "changed": False, **await get_plugin_root()}
+
+    # 防止把目录移进自身，造成递归搬迁
+    for parent, child in ((old_root, new_root), (new_root, old_root)):
+        try:
+            child.relative_to(parent)
+        except ValueError:
+            continue
+        raise HTTPException(status_code=422, detail="新旧目录不能互相包含")
+
+    try:
+        new_root.mkdir(parents=True, exist_ok=True)
+        probe = new_root / f".write-probe-{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as error:
+        raise HTTPException(status_code=422, detail=f"目录不可写: {error}")
+
+    leftovers = [
+        item.name for item in new_root.iterdir() if not item.name.startswith(".")
+    ]
+    if leftovers:
+        raise HTTPException(
+            status_code=409,
+            detail=f"目标目录非空: {', '.join(sorted(leftovers)[:5])}",
+        )
+
+    from plugin_bus.runtime import shutdown_plugin_runtimes
+
+    await shutdown_plugin_runtimes()
+
+    moved: list[tuple[Path, Path]] = []
+    try:
+        if old_root.is_dir():
+            for child in old_root.iterdir():
+                if child.name.startswith("."):
+                    continue
+                target = new_root / child.name
+                shutil.move(str(child), str(target))
+                moved.append((child, target))
+    except OSError as error:
+        for source, target in reversed(moved):
+            try:
+                if target.exists():
+                    shutil.move(str(target), str(source))
+            except OSError:
+                logger.warning("回滚插件目录失败: %s", target, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"迁移插件目录失败: {error}")
+
+    agent_config.reload_plugin_root(new_root)
+    _update_env_file({"HARNESS_PLUGIN_ROOT": str(new_root)})
+
+    from api.agent_loader import agent_loader
+
+    await agent_loader.reset_agents()
+    logger.info("插件根目录已切换：%s -> %s", old_root, new_root)
+    return {"ok": True, "changed": True, **await get_plugin_root()}
 
 
 @router.get("/settings/sandbox/status")

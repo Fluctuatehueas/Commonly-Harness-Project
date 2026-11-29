@@ -64,6 +64,34 @@ DDL_STATEMENTS = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_plugin_audit_user ON plugin_audit(user_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_plugin_audit_plugin ON plugin_audit(user_id, plugin_id, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS plugin_publish (
+        id                   BIGSERIAL PRIMARY KEY,
+        user_id              TEXT NOT NULL,
+        plugin_id            TEXT NOT NULL,
+        version              TEXT NOT NULL,
+        name                 TEXT NOT NULL,
+        description          TEXT NOT NULL DEFAULT '',
+        author_json          JSONB NOT NULL DEFAULT '{}'::jsonb,
+        tags_json            JSONB NOT NULL DEFAULT '[]'::jsonb,
+        capabilities_json    JSONB NOT NULL DEFAULT '[]'::jsonb,
+        permissions_json     JSONB NOT NULL DEFAULT '[]'::jsonb,
+        license              TEXT NOT NULL DEFAULT '',
+        harness_version_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        runtime_kind         TEXT NOT NULL,
+        transport_kind       TEXT NOT NULL,
+        manifest_json        JSONB NOT NULL,
+        package_path         TEXT NOT NULL,
+        sha256               TEXT NOT NULL,
+        size_bytes           BIGINT NOT NULL DEFAULT 0,
+        status               TEXT NOT NULL DEFAULT 'published',
+        created_at           TIMESTAMPTZ DEFAULT now(),
+        updated_at           TIMESTAMPTZ DEFAULT now(),
+        UNIQUE (user_id, plugin_id, version)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_plugin_publish_plugin ON plugin_publish(plugin_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_plugin_publish_user ON plugin_publish(user_id, updated_at DESC)",
 ]
 
 
@@ -368,6 +396,159 @@ class PluginStore:
                 )
             rows = await cursor.fetchall()
         return [dict(row) for row in rows]
+
+    # ---------- 市场发布 ----------
+
+    async def upsert_publish(
+        self,
+        *,
+        user_id: str,
+        plugin_id: str,
+        version: str,
+        name: str,
+        description: str = "",
+        author: dict[str, Any] | None = None,
+        tags: list[str] | None = None,
+        capabilities: list[str] | None = None,
+        permissions: list[str] | None = None,
+        license: str = "",
+        harness_version: dict[str, Any] | None = None,
+        runtime_kind: str,
+        transport_kind: str,
+        manifest: dict[str, Any],
+        package_path: str,
+        sha256: str,
+        size_bytes: int = 0,
+        status: str = "published",
+    ) -> None:
+        """写入/更新一条发布记录；同一 (user_id, plugin_id, version) 覆盖。"""
+        from psycopg.types.json import Jsonb
+
+        conn = await self._get_conn()
+        async with conn.cursor() as cursor:
+            await cursor.execute(
+                """
+                INSERT INTO plugin_publish
+                    (user_id, plugin_id, version, name, description,
+                     author_json, tags_json, capabilities_json, permissions_json,
+                     license, harness_version_json, runtime_kind, transport_kind,
+                     manifest_json, package_path, sha256, size_bytes, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (user_id, plugin_id, version) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    description = EXCLUDED.description,
+                    author_json = EXCLUDED.author_json,
+                    tags_json = EXCLUDED.tags_json,
+                    capabilities_json = EXCLUDED.capabilities_json,
+                    permissions_json = EXCLUDED.permissions_json,
+                    license = EXCLUDED.license,
+                    harness_version_json = EXCLUDED.harness_version_json,
+                    runtime_kind = EXCLUDED.runtime_kind,
+                    transport_kind = EXCLUDED.transport_kind,
+                    manifest_json = EXCLUDED.manifest_json,
+                    package_path = EXCLUDED.package_path,
+                    sha256 = EXCLUDED.sha256,
+                    size_bytes = EXCLUDED.size_bytes,
+                    status = EXCLUDED.status,
+                    updated_at = now()
+                """,
+                (
+                    user_id,
+                    plugin_id,
+                    version,
+                    name,
+                    description,
+                    Jsonb(author or {}),
+                    Jsonb(tags or []),
+                    Jsonb(capabilities or []),
+                    Jsonb(permissions or []),
+                    license,
+                    Jsonb(harness_version or {}),
+                    runtime_kind,
+                    transport_kind,
+                    Jsonb(manifest),
+                    package_path,
+                    sha256,
+                    int(size_bytes),
+                    status,
+                ),
+            )
+
+    async def list_publish(
+        self,
+        user_id: str | None = None,
+        *,
+        status: str = "published",
+    ) -> list[dict[str, Any]]:
+        """按用户列出发布记录；``user_id`` 为空时返回全市场。"""
+        conn = await self._get_conn()
+        async with conn.cursor() as cursor:
+            if user_id:
+                await cursor.execute(
+                    """
+                    SELECT * FROM plugin_publish
+                    WHERE user_id = %s AND status = %s
+                    ORDER BY updated_at DESC, plugin_id
+                    """,
+                    (user_id, status),
+                )
+            else:
+                await cursor.execute(
+                    """
+                    SELECT * FROM plugin_publish
+                    WHERE status = %s
+                    ORDER BY plugin_id, version DESC
+                    """,
+                    (status,),
+                )
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def get_publish(
+        self, user_id: str, plugin_id: str, version: str = ""
+    ) -> dict[str, Any] | None:
+        conn = await self._get_conn()
+        async with conn.cursor() as cursor:
+            if version:
+                await cursor.execute(
+                    """
+                    SELECT * FROM plugin_publish
+                    WHERE user_id = %s AND plugin_id = %s AND version = %s
+                    """,
+                    (user_id, plugin_id, version),
+                )
+            else:
+                await cursor.execute(
+                    """
+                    SELECT * FROM plugin_publish
+                    WHERE user_id = %s AND plugin_id = %s
+                    ORDER BY updated_at DESC LIMIT 1
+                    """,
+                    (user_id, plugin_id),
+                )
+            row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def delete_publish(
+        self, user_id: str, plugin_id: str, version: str = ""
+    ) -> int:
+        """删除发布记录；返回受影响行数。"""
+        conn = await self._get_conn()
+        async with conn.cursor() as cursor:
+            if version:
+                await cursor.execute(
+                    """
+                    DELETE FROM plugin_publish
+                    WHERE user_id = %s AND plugin_id = %s AND version = %s
+                    """,
+                    (user_id, plugin_id, version),
+                )
+            else:
+                await cursor.execute(
+                    "DELETE FROM plugin_publish WHERE user_id = %s AND plugin_id = %s",
+                    (user_id, plugin_id),
+                )
+            return int(cursor.rowcount or 0)
 
 
 __all__ = ["PluginStore", "DDL_STATEMENTS"]

@@ -34,6 +34,7 @@ from agent.evolution.reward import append_reward, classify_tool_outcome
 from agent.evolution.tool_health import record_tool_health
 from agent.evolution.trace_governor import govern_event
 from agent.trajectory_store import append_trajectory_event, truncate_text
+from agent.tool_kind import classify_tool
 from agent.tools.async_sandbox_tools import START_ASYNC_TASK_TOOL_NAME
 from agent.tools.hitl_tool import request_additional_info, request_user_choice
 
@@ -101,6 +102,23 @@ def _usage_tokens(message: Any) -> dict[str, int]:
         }.items()
         if value is not None
     }
+
+
+def _latest_input_tokens(messages: list[Any]) -> int:
+    """取最近一条 AI 消息记录的真实输入 Token。
+
+    模型返回的 ``usage_metadata.input_tokens`` 是唯一与实际请求一致的口径
+    （含系统提示、工具 schema、技能与记忆），比 ``count_tokens_approximately``
+    只数消息正文更接近聊天页圆环展示的占用。
+    """
+    for message in reversed(messages):
+        if getattr(message, "type", None) != "ai":
+            continue
+        usage = _usage_tokens(message)
+        input_tokens = int(usage.get("input") or 0)
+        if input_tokens > 0:
+            return input_tokens
+    return 0
 
 
 def _reasoning_text(message: Any) -> str:
@@ -190,8 +208,23 @@ class TrajectoryMiddleware(AgentMiddleware):
                 current = self._thread_runs.setdefault(thread_id, current)
         return current
 
+    def _snapshot_for_tokens(self, used: int) -> dict[str, Any]:
+        """用给定 Token 数构造上下文快照。"""
+        limit = self._context_limit
+        pct = round(used / limit, 4) if limit > 0 else 0.0
+        return {"used_tokens": max(int(used), 0), "limit": limit, "pct": pct}
+
     def _context_snapshot(self, messages: list[Any], system_message: Any = None) -> dict[str, Any]:
-        """计算当前上下文 Token 与占用比例。"""
+        """计算当前上下文 Token 与占用比例。
+
+        优先取最近一次模型调用真实返回的 ``input_tokens``：它与聊天页圆环、
+        会话用量使用同一口径（包含工具 schema / 系统提示 / 注入内容）。
+        只有历史消息里没有 usage 时，才退回本地近似计数，避免曲线与圆环
+        出现「一边 127K、一边 60K」的偏差。
+        """
+        actual = _latest_input_tokens(messages)
+        if actual > 0:
+            return self._snapshot_for_tokens(actual)
         counted = list(messages)
         if system_message is not None:
             counted.append(system_message)
@@ -199,9 +232,7 @@ class TrajectoryMiddleware(AgentMiddleware):
             used = int(count_tokens_approximately(messages=counted))
         except Exception:
             used = 0
-        limit = self._context_limit
-        pct = round(used / limit, 4) if limit > 0 else 0.0
-        return {"used_tokens": used, "limit": limit, "pct": pct}
+        return self._snapshot_for_tokens(used)
 
     def _bump(self, run_id: str, key: str) -> None:
         stats = self._stats.setdefault(run_id, {})
@@ -336,6 +367,12 @@ class TrajectoryMiddleware(AgentMiddleware):
             response_messages[-1] if response_messages else None,
         )
         ended = _now()
+        usage = _usage_tokens(ai_message)
+        # 本次调用的真实输入量才是此步上下文占用；近似计数漏掉工具 schema，
+        # 会让轨迹曲线明显低于聊天页圆环。
+        if int(usage.get("input") or 0) > 0:
+            snapshot = self._snapshot_for_tokens(int(usage["input"]))
+            self._contexts[run_id] = snapshot
         tool_calls = list(getattr(ai_message, "tool_calls", []) or [])
         tool_names = [str(call.get("name", "")) for call in tool_calls if isinstance(call, dict)]
         content = _message_text(ai_message)
@@ -358,7 +395,7 @@ class TrajectoryMiddleware(AgentMiddleware):
                     context=snapshot,
                     preview=truncate_text(content, min(self._max_text, 600)),
                     result=truncate_text(_reasoning_text(ai_message), self._max_text),
-                    tokens=_usage_tokens(ai_message),
+                    tokens=usage,
                     tool_names=tool_names,
                     parent_id=self._run_root.get(run_id, ""),
                     graph="main",
@@ -383,7 +420,8 @@ class TrajectoryMiddleware(AgentMiddleware):
         call = request.tool_call or {}
         tool_name = str(call.get("name", "tool"))
         args = call.get("args", {})
-        event_type = self._tool_event_type(tool_name)
+        kind_info = classify_tool(tool_name, args)
+        event_type = self._tool_event_type(tool_name, args)
         started = _now()
         try:
             result = await handler(request)
@@ -401,6 +439,10 @@ class TrajectoryMiddleware(AgentMiddleware):
                 ended=ended,
                 tool_name=tool_name,
                 tool_call_id=str(call.get("id", "")),
+                tool_kind=kind_info.get("kind", ""),
+                tool_resource=kind_info.get("resource", ""),
+                server_id=kind_info.get("server_id", ""),
+                plugin_id=kind_info.get("plugin_id", ""),
                 subagent_name=_subagent_name(args),
                 args=truncate_text(_tool_args_text(args), self._max_text),
                 result=truncate_text(exc, self._max_text),
@@ -436,6 +478,10 @@ class TrajectoryMiddleware(AgentMiddleware):
                 ended=ended,
                 tool_name=tool_name,
                 tool_call_id=str(call.get("id", "")),
+                tool_kind=kind_info.get("kind", ""),
+                tool_resource=kind_info.get("resource", ""),
+                server_id=kind_info.get("server_id", ""),
+                plugin_id=kind_info.get("plugin_id", ""),
                 subagent_name=_subagent_name(args),
                 args=truncate_text(_tool_args_text(args), self._max_text),
                 result=truncate_text(self._tool_result_text(result), self._max_text),
@@ -461,18 +507,23 @@ class TrajectoryMiddleware(AgentMiddleware):
     # ---------- 内部工具 ----------
 
     @staticmethod
-    def _tool_event_type(tool_name: str) -> str:
+    def _tool_event_type(tool_name: str, args: Any = None) -> str:
         if tool_name in SKILL_TOOLS:
             return "skill"
         if tool_name in DELEGATION_TOOLS:
             return "delegation"
         if tool_name in HITL_TOOL_NAMES:
             return "hitl"
+        kind = classify_tool(tool_name, args).get("kind", "tool")
+        if kind in {"skill", "mcp", "plugin"}:
+            return kind
         return "tool"
 
     def _tool_label(self, tool_name: str, args: Any, event_type: str) -> str:
         if event_type == "skill":
-            return f"使用技能：{tool_name}"
+            info = classify_tool(tool_name, args)
+            resource = info.get("resource") or tool_name
+            return f"使用技能：{resource}"
         if event_type == "delegation":
             subagent = _subagent_name(args)
             return f"委派子任务：{subagent or tool_name}"
@@ -482,6 +533,12 @@ class TrajectoryMiddleware(AgentMiddleware):
                 if needed:
                     return f"请求人工介入：{needed[:80]}"
             return "请求人工介入"
+        if event_type == "mcp":
+            info = classify_tool(tool_name, args)
+            return f"调用 MCP：{info.get('server_id', '')} / {info.get('resource', tool_name)}"
+        if event_type == "plugin":
+            info = classify_tool(tool_name, args)
+            return f"调用插件：{info.get('plugin_id', '')} / {info.get('resource', tool_name)}"
         return f"调用工具：{tool_name}"
 
     @staticmethod
@@ -528,6 +585,10 @@ class TrajectoryMiddleware(AgentMiddleware):
         tool_name: str = "",
         tool_call_id: str = "",
         tool_names: list[str] | None = None,
+        tool_kind: str = "",
+        tool_resource: str = "",
+        server_id: str = "",
+        plugin_id: str = "",
         subagent_name: str = "",
         summary: dict[str, Any] | None = None,
         parent_id: str = "",
@@ -562,6 +623,10 @@ class TrajectoryMiddleware(AgentMiddleware):
             "tool_name": tool_name,
             "tool_call_id": tool_call_id,
             "tool_names": tool_names or [],
+            "tool_kind": tool_kind,
+            "tool_resource": tool_resource,
+            "server_id": server_id,
+            "plugin_id": plugin_id,
             "subagent_name": subagent_name,
             "source": "main",
             "summary": summary or {},

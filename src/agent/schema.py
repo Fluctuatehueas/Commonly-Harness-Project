@@ -273,6 +273,12 @@ class Message(BaseModel):
     source: Optional[str] = Field(None, description="消息来源: main 或子 Agent 名称")
     # 以下字段只用于工具消息，使历史恢复后的展示与 SSE 过程一致。
     tool_name: Optional[str] = Field(None, description="工具名称")
+    tool_kind: Optional[str] = Field(
+        None, description="工具来源: tool / skill / mcp / plugin / delegation"
+    )
+    tool_resource: Optional[str] = Field(
+        None, description="工具所属资源：技能名 / MCP 服务 ID / 插件工具名"
+    )
     tool_status: Optional[str] = Field(None, description="工具状态: calling / done / error")
     text: Optional[str] = Field(None, description="工具结果文本")
     args: Optional[str] = Field(None, description="工具调用参数")
@@ -281,6 +287,14 @@ class Message(BaseModel):
     tokens: Optional[Dict[str, int]] = Field(None, description="单轮 Token 消耗 input/output/total")
     # 助手消息：用户对这条回答的最新反馈，供刷新后回显。
     feedback: Optional[str] = Field(None, description="like / dislike / null")
+    # 助手消息：本轮回答末尾的快捷选项，刷新后仍可点击。
+    quick_options: Optional[List[str]] = Field(
+        None, description="每轮回答后生成的 2~4 个快捷选项"
+    )
+    # 助手消息：本轮隐私风险检测结果（脱敏摘要），刷新后仍显示提示。
+    privacy: Optional[Dict[str, Any]] = Field(
+        None, description="隐私风险摘要：risk / categories / message"
+    )
     # 用户消息：随消息发送的附件元信息（不含磁盘路径），供历史回放缩略图与图标。
     attachments: Optional[List[Dict[str, Any]]] = Field(
         None, description="附件元信息列表 id/name/ext/kind/mime/size"

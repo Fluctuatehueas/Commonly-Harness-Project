@@ -19,7 +19,7 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable
 
 from fastapi import HTTPException
 from langchain_core.messages import AIMessage
@@ -34,7 +34,7 @@ from agent.config import (
 from agent.history_reader import ThreadHistoryReader
 from agent.schema import AsyncTaskBinding, UserGroup
 from agent.trajectory_store import delete_trajectory, list_trajectory_events
-from agent.usage_store import delete_usage, read_usage
+from agent.usage_store import delete_usage, read_usage, set_context_used
 from agent.feedback_store import (
     delete_feedback_thread,
     feedback_map_for_thread,
@@ -75,7 +75,11 @@ class AgentLoader:
     不能作为多进程共享状态使用。
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        extra_tools_provider: Callable[[str], Iterable[Any]] | None = None,
+    ) -> None:
         self._user_groups: dict[str, UserGroup] = {}
         self._lock = asyncio.Lock()
         self._user_locks: dict[str, asyncio.Lock] = {}
@@ -87,8 +91,20 @@ class AgentLoader:
         self._history_reader: ThreadHistoryReader | None = None
         self._sandbox_manager: SandboxManager | None = None
         self._mcp_watch_task: asyncio.Task | None = None
+        # 外部工具提供者：gRPC/远程桥接层按 user_id 返回额外工具（如 C# ToolService）。
+        self._extra_tools_provider = extra_tools_provider
         # 线程级异步任务索引兼容旧数据的回填标记，避免每次轮询都扫描扁平命名空间。
         self._async_task_backfilled: set[str] = set()
+
+    def _extra_tools(self, user_id: str) -> tuple[Any, ...]:
+        """读取外部工具；提供者异常时降级为空，不影响 Agent 构图。"""
+        if self._extra_tools_provider is None:
+            return ()
+        try:
+            return tuple(self._extra_tools_provider(user_id) or ())
+        except Exception:
+            logger.warning("外部工具提供者执行失败，跳过注入", exc_info=True)
+            return ()
 
     async def initialize(self) -> None:
         """初始化持久化资源和 Agent 工厂，并在后台调度沙箱预热。"""
@@ -221,6 +237,15 @@ class AgentLoader:
         # 命令绑定只影响本轮：空绑定保持原有缓存行为。
         binding_payload = normalize_binding(binding)
         binding_key = binding_hash(binding_payload)
+        # 项目级技能的内容会在构图时拼进系统提示；不同项目必须使用不同的图。
+        project_key = ""
+        if binding_payload and binding_payload.get("skills") and thread_id:
+            try:
+                project = await self.resolve_project(user_id, thread_id)
+                if project.kind == "project" and project.root is not None:
+                    project_key = str(project.id or "")
+            except Exception:
+                project_key = ""
 
         # 用户级锁防止重复构建；沙箱探测和构图不会阻塞其他用户。
         async with self._user_locks.setdefault(user_id, asyncio.Lock()):
@@ -249,6 +274,8 @@ class AgentLoader:
             )
             if binding_key:
                 cache_key = f"{cache_key}:{binding_key}"
+            if project_key:
+                cache_key = f"{cache_key}:p:{project_key}"
             agent = group.agents.get(cache_key)
             if agent is None:
                 from agent.agent_team.factory import (
@@ -281,6 +308,7 @@ class AgentLoader:
                     integration_server_id=integration_server_id or None,
                     agent_context=context,
                     command_binding=binding_payload,
+                    extra_tools=self._extra_tools(user_id),
                 )
                 group.agents[cache_key] = agent
                 if binding_key:
@@ -699,10 +727,76 @@ class AgentLoader:
         )
 
     async def get_thread_usage(self, user_id: str, thread_id: str) -> dict[str, Any]:
-        """读取会话 Token 统计：逐轮明细 + 累计值（由 TokenUsageMiddleware 写入）。"""
+        """读取会话 Token 统计：逐轮明细 + 累计值（由 TokenUsageMiddleware 写入）。
+
+        上下文窗口按该会话当前 Agent 的有效模型配置解析，而不是全局窗口：
+        同一会话切换 Agent 后，用量接口与圆环必须立即跟随新 Agent。
+        """
         await self.initialize()
         assert self._store is not None
-        return await read_usage(self._store, user_id=user_id, thread_id=thread_id)
+        window = await self.session_context_limit(user_id, thread_id)
+        return await read_usage(
+            self._store,
+            user_id=user_id,
+            thread_id=thread_id,
+            context_window=window,
+        )
+
+    async def session_context_limit(self, user_id: str, thread_id: str) -> int:
+        """会话当前生效的上下文窗口（Agent → 组 → 用户默认）。"""
+        session = await self.get_session(user_id, thread_id) or {}
+        agent_id = str(session.get("agent_id") or "default")
+        group_id = str(session.get("group_id") or "")
+        if not agent_config.AGENT_TEAM_ENABLED:
+            group_id = ""
+        return await self.effective_context_limit(user_id, agent_id, group_id)
+
+    async def effective_model(
+        self,
+        user_id: str,
+        agent_id: str = "default",
+        group_id: str = "",
+    ) -> dict[str, Any]:
+        """解析 Agent 本轮生效的模型配置，供压缩等图外能力复用。"""
+        await self.initialize()
+        assert self._store is not None
+        from agent.agent_team.factory import AgentContextFactory
+        from agent.user_data import model_settings
+
+        context = await AgentContextFactory(self._store, user_id).build(
+            str(agent_id or "default"), str(group_id or "") or None
+        )
+        return context.resolve_model(model_settings(user_id))
+
+    async def effective_context_limit(
+        self,
+        user_id: str,
+        agent_id: str = "default",
+        group_id: str = "",
+    ) -> int:
+        """有效的上下文窗口；解析失败时回退用户默认窗口。"""
+        from agent.config import context_limit_for
+
+        try:
+            model = await self.effective_model(user_id, agent_id, group_id)
+            limit = int(model.get("context_limit") or 0)
+        except Exception:
+            logger.warning("解析 Agent 模型窗口失败，回退用户默认窗口", exc_info=True)
+            limit = 0
+        return limit or int(context_limit_for(user_id))
+
+    async def set_thread_context_used(
+        self, user_id: str, thread_id: str, used_tokens: int
+    ) -> None:
+        """人工压缩后同步会话的当前上下文占用。"""
+        await self.initialize()
+        assert self._store is not None
+        await set_context_used(
+            self._store,
+            user_id=user_id,
+            thread_id=thread_id,
+            used_tokens=used_tokens,
+        )
 
     async def get_store(self) -> Any:
         """返回已初始化的 Store，供反馈等附属数据直接读写。"""

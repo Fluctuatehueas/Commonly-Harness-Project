@@ -157,6 +157,26 @@ async def handle_rag(ctx: CommandContext) -> CommandResult:
     )
 
 
+async def _project_resources(
+    ctx: CommandContext, kind: str
+) -> list[dict[str, Any]]:
+    """读取当前会话所属项目的项目级技能或插件；自由会话返回空列表。"""
+    if not ctx.thread_id:
+        return []
+    try:
+        from api.agent_loader import agent_loader
+        from agent.project_files import list_project_plugins, list_project_skills
+
+        project = await agent_loader.resolve_project(ctx.user_id, ctx.thread_id)
+        if project.kind != "project" or project.root is None:
+            return []
+        if kind == "skills":
+            return list_project_skills(project.root)
+        return list_project_plugins(project.root)
+    except Exception:
+        return []
+
+
 async def handle_list_agents(ctx: CommandContext) -> CommandResult:
     from api.agents import list_agents
 
@@ -194,6 +214,18 @@ async def handle_list_skills(ctx: CommandContext) -> CommandResult:
         ]
         for item in items
     ]
+    # 项目级技能只对当前会话所属项目可见，控制台全局技能页不展示。
+    project_items = await _project_resources(ctx, "skills")
+    rows.extend(
+        [
+            item.get("name", ""),
+            item.get("title", ""),
+            "项目",
+            "project",
+            _cell(True),
+        ]
+        for item in project_items
+    )
     return CommandResult(
         command="list_skills",
         kind="table",
@@ -242,6 +274,17 @@ async def handle_list_plugins(ctx: CommandContext) -> CommandResult:
         ]
         for item in items
     ]
+    for item in await _project_resources(ctx, "plugins"):
+        rows.append(
+            [
+                item.get("plugin_id", ""),
+                item.get("name", ""),
+                item.get("version", ""),
+                "project",
+                _cell(True),
+                0,
+            ]
+        )
     return CommandResult(
         command="list_plugins",
         kind="table",

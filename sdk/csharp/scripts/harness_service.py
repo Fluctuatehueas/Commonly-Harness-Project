@@ -26,11 +26,14 @@ from agent.config import (  # noqa: E402
     ASYNC_AGENT_PROTOCOL_URL,
     MODEL_THINKING_ENABLED,
     OPEN_SANDBOX_API_KEY,
-    PLANNER_ENABLED,
-    PLANNER_VISION_ENABLED,
     SKILLS_ROOT,
     reload_model_config,
 )
+try:  # 本地系统未内置 Planner，缺失时按关闭处理
+    from agent.config import PLANNER_ENABLED, PLANNER_VISION_ENABLED  # noqa: E402
+except ImportError:  # pragma: no cover - 宿主差异兜底
+    PLANNER_ENABLED = False
+    PLANNER_VISION_ENABLED = False
 from agent.tools.commom_tools import get_basic_tools  # noqa: E402
 from agent.tools.mcp_client import load_mcp_config  # noqa: E402
 from api.agent_loader import AgentLoader  # noqa: E402

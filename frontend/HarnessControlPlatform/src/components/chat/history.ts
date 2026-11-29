@@ -1,5 +1,5 @@
 // 历史消息转换：主对话页与悬浮助手共用，保证两处对同一份后端数据的分组一致。
-import { categoryOf, type ChatMsg, type MessageTokens } from '@/stores/chat'
+import { categoryOf, type ChatMsg, type MessageTokens, type PrivacySummary } from '@/stores/chat'
 import type { ContextFile } from '@/api/context'
 
 export interface HistoryMessage {
@@ -7,6 +7,8 @@ export interface HistoryMessage {
   role: string
   content?: string
   tool_name?: string
+  tool_kind?: string
+  tool_resource?: string
   tool_status?: string
   tool_call_id?: string
   text?: string
@@ -19,6 +21,8 @@ export interface HistoryMessage {
   attachments?: ContextFile[]
   // 本轮应答的 Agent id；旧会话没有该字段，前端回落到当前选择。
   agent_id?: string
+  quick_options?: string[] | null
+  privacy?: PrivacySummary | null
 }
 
 export interface HistorySessionUsage {
@@ -76,6 +80,8 @@ export function mapHistoryMessages(data: HistoryPayload): {
         content: m.content,
         tokens: m.tokens,
         feedback: m.feedback,
+        quickOptions: m.quick_options || undefined,
+        privacy: m.privacy || undefined,
         at,
       }
     }
@@ -85,7 +91,9 @@ export function mapHistoryMessages(data: HistoryPayload): {
       kind: 'tool',
       toolCallId: m.tool_call_id || m.id || `h-t-${i}`,
       toolName: name,
-      category: categoryOf(name),
+      category: categoryOf(name, m.tool_kind),
+      toolKind: (m.tool_kind as ChatMsg['toolKind']) || undefined,
+      toolResource: m.tool_resource || undefined,
       args: m.args || '',
       result: m.text || '',
       status:

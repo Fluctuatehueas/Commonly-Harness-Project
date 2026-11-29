@@ -433,6 +433,21 @@ FEEDBACK_RETENTION_DAYS = int(os.getenv("HARNESS_FEEDBACK_RETENTION_DAYS", "180"
 FEEDBACK_MAX_RECORDS = int(os.getenv("HARNESS_FEEDBACK_MAX_RECORDS", "20000"))
 
 # ============================================================
+# 快捷选项与语音识别
+# ============================================================
+# 每轮回答末尾生成 2~4 个快捷选项；用户可在设置页关闭。
+QUICK_OPTIONS_ENABLED = _env_flag("HARNESS_QUICK_OPTIONS", True)
+
+# 阿里云 DashScope 实时语音识别。
+# 未配置 DASHSCOPE_API_KEY 时 /asr/stream 直接拒绝并发返回明确提示。
+DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
+ASR_MODEL = os.getenv("HARNESS_ASR_MODEL", "paraformer-realtime-v2")
+ASR_SAMPLE_RATE = int(os.getenv("HARNESS_ASR_SAMPLE_RATE", "16000"))
+ASR_ENABLED = _env_flag("HARNESS_ASR_ENABLED", True)
+# 单次语音会话最长秒数，避免浏览器长时间占用识别通道。
+ASR_MAX_SECONDS = int(os.getenv("HARNESS_ASR_MAX_SECONDS", "120"))
+
+# ============================================================
 # 运行时异常捕获与重试
 # ============================================================
 # 只对瞬时异常（网络、模型 5xx/429、连接中断）重试；确定性异常直接失败。
@@ -652,6 +667,8 @@ def harness_home_info() -> dict[str, Any]:
         "harness_home": str(HARNESS_HOME),
         "fallback": PUBLISH_PROGRAM_PATH is None or HARNESS_HOME != PUBLISH_PROGRAM_PATH,
         "user_data_dir": str(USER_DATA_DIR),
+        "plugins_root": str(PLUGIN_ROOT),
+        "plugin_market_root": str(PLUGIN_MARKET_ROOT),
     }
 
 
@@ -977,6 +994,50 @@ PLUGIN_BUILTIN_ROOT = PLUGIN_ROOT / "builtin"
 PLUGIN_CATALOG_ROOT = PLUGIN_ROOT / "catalog"
 PLUGIN_CATALOG_PATH = PLUGIN_CATALOG_ROOT / "catalog.json"
 PLUGIN_USERS_ROOT = PLUGIN_ROOT / "users"
+
+
+def _plugin_market_root() -> Path:
+    """插件市场仓库：作者发布产物的统一存放目录。
+
+    读取 ``PLUGIN_MARKET_PATH``，相对路径按仓库根解析，默认 ``<仓库>/plugins_market``。
+    """
+    raw = (os.getenv("PLUGIN_MARKET_PATH") or "").strip()
+    repo_root = Path(__file__).resolve().parents[2]
+    path = Path(raw).expanduser() if raw else repo_root / "plugins_market"
+    if not path.is_absolute():
+        path = repo_root / path
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        logger.warning(
+            "插件市场目录不可写：%s（%s）", path, type(error).__name__
+        )
+    return path.resolve()
+
+
+PLUGIN_MARKET_ROOT = _plugin_market_root()
+
+
+def reload_plugin_root(root: str | Path | None = None) -> Path:
+    """切换插件安装根目录。
+
+    调用方必须先停掉插件进程并完成数据迁移；这里只更新模块级路径，
+    依赖 ``PLUGIN_USERS_ROOT`` 的函数会自动使用新值。
+    """
+    global PLUGIN_ROOT, PLUGIN_BUILTIN_ROOT, PLUGIN_CATALOG_ROOT
+    global PLUGIN_CATALOG_PATH, PLUGIN_USERS_ROOT
+
+    if root is not None:
+        resolved = Path(root).expanduser().resolve()
+        os.environ["HARNESS_PLUGIN_ROOT"] = str(resolved)
+    else:
+        resolved = _plugin_root()
+    PLUGIN_ROOT = resolved
+    PLUGIN_BUILTIN_ROOT = PLUGIN_ROOT / "builtin"
+    PLUGIN_CATALOG_ROOT = PLUGIN_ROOT / "catalog"
+    PLUGIN_CATALOG_PATH = PLUGIN_CATALOG_ROOT / "catalog.json"
+    PLUGIN_USERS_ROOT = PLUGIN_ROOT / "users"
+    return PLUGIN_ROOT
 
 
 def plugin_user_root(user_id: str) -> Path:

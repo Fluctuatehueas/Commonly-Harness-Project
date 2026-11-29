@@ -159,10 +159,14 @@ def model_settings(user_id: str | None) -> dict[str, Any]:
     web_search = override.get("web_search_enabled")
     if web_search is None:
         web_search = bool(config.WEB_SEARCH_ENABLED)
+    quick_options = override.get("quick_options_enabled")
+    if quick_options is None:
+        quick_options = bool(config.QUICK_OPTIONS_ENABLED)
     return {
         **global_model_settings(),
         "thinking_enabled": bool(thinking),
         "web_search_enabled": bool(web_search),
+        "quick_options_enabled": bool(quick_options),
     }
 
 
@@ -175,6 +179,7 @@ def public_model_settings(user_id: str | None) -> dict[str, Any]:
         "has_api_key": bool(settings["api_key"]),
         "thinking_enabled": settings["thinking_enabled"],
         "web_search_enabled": settings["web_search_enabled"],
+        "quick_options_enabled": settings["quick_options_enabled"],
         "context_limit": settings["context_limit"],
     }
 

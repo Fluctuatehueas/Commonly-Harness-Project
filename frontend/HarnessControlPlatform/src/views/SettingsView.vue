@@ -37,6 +37,7 @@ import {
   updateArchiveSettings,
   updateContextSettings,
   updateGlobalModelSettings,
+  updatePluginRoot,
   updateSandboxSettings,
   type ContextSettings,
   type GlobalModelSettings,
@@ -207,6 +208,32 @@ async function loadSandbox() {
     sandboxError.value = (err as Error).message
   } finally {
     sandboxLoading.value = false
+  }
+}
+
+// ---------- 插件库位置 ----------
+const pluginRootOpen = ref(false)
+const pluginRootSaving = ref(false)
+const pluginRootForm = ref('')
+
+function openPluginRoot() {
+  pluginRootForm.value = paths.value?.plugins_root || ''
+  pluginRootOpen.value = true
+}
+
+async function savePluginRoot() {
+  const value = pluginRootForm.value.trim()
+  if (!value || pluginRootSaving.value) return
+  pluginRootSaving.value = true
+  try {
+    const result = await updatePluginRoot(value)
+    ElMessage.success(result.changed ? '插件库位置已切换' : '插件库位置未变化')
+    pluginRootOpen.value = false
+    await loadSandbox()
+  } catch (err) {
+    ElMessage.error((err as Error).message)
+  } finally {
+    pluginRootSaving.value = false
   }
 }
 
@@ -560,6 +587,18 @@ onMounted(() => {
               :model-value="settings.webSearch"
               :disabled="settings.saving || settings.online === false"
               @update:model-value="(v: string | number | boolean) => settings.setWebSearch(Boolean(v))"
+            />
+          </li>
+          <li>
+            <el-icon class="icon"><MagicStick /></el-icon>
+            <span class="text">
+              <strong>快捷选项</strong>
+              <span>每轮回答后生成 2~4 个可点击的下一步；关闭后不再生成</span>
+            </span>
+            <el-switch
+              :model-value="settings.quickOptions"
+              :disabled="settings.saving || settings.online === false"
+              @update:model-value="(v: string | number | boolean) => settings.setQuickOptions(Boolean(v))"
             />
           </li>
         </ul>
@@ -1031,12 +1070,42 @@ onMounted(() => {
             <span>技能库</span>
             <code>{{ paths.skills_root }}</code>
           </div>
+          <div class="path-row">
+            <span>插件库</span>
+            <code>{{ paths.plugins_root || '未配置' }}</code>
+            <el-button link type="primary" @click="openPluginRoot">修改</el-button>
+          </div>
+          <div class="path-row">
+            <span>插件市场</span>
+            <code>{{ paths.plugin_market_root || '未配置' }}</code>
+          </div>
           <p v-if="paths.fallback" class="path-warn">
             默认目录 <code>{{ paths.preferred_dir }}</code> 不可写（{{ paths.error }}），
             已自动降级到 <code>{{ paths.user_data_dir }}</code>。
             如需写入 AppData，请检查受控文件夹访问/目录权限，或改用普通用户身份运行。
           </p>
         </div>
+
+        <el-dialog
+          v-model="pluginRootOpen"
+          title="修改插件库位置"
+          width="560px"
+          :close-on-click-modal="false"
+        >
+          <el-input
+            v-model="pluginRootForm"
+            placeholder="绝对路径，例如 C:\Users\联系\AppData\Local\CommonHarness\plugins"
+          />
+          <p class="path-warn">
+            切换时会停止所有插件进程，并把现有插件目录移动到新位置；目标目录必须为空。
+          </p>
+          <template #footer>
+            <el-button @click="pluginRootOpen = false">取消</el-button>
+            <el-button type="primary" :loading="pluginRootSaving" @click="savePluginRoot">
+              切换
+            </el-button>
+          </template>
+        </el-dialog>
 
         <div class="foot">
           <el-icon><Lock /></el-icon>

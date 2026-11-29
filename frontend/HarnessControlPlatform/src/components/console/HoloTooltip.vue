@@ -8,6 +8,7 @@ withDefaults(
     code?: string
     footer?: string
     placement?: 'top' | 'bottom' | 'left' | 'right'
+    trigger?: 'hover' | 'click' | 'focus' | 'contextmenu'
     width?: number
   }>(),
   {
@@ -15,6 +16,7 @@ withDefaults(
     code: '',
     footer: '',
     placement: 'top',
+    trigger: 'hover',
     width: 300,
   },
 )
@@ -26,7 +28,14 @@ defineSlots<{
 </script>
 
 <template>
-  <el-tooltip :placement="placement" :show-after="120" popper-class="holo-tooltip" effect="dark">
+  <el-tooltip
+    :placement="placement"
+    :trigger="trigger"
+    :show-after="120"
+    :enterable="true"
+    popper-class="holo-tooltip"
+    effect="dark"
+  >
     <template #content>
       <div class="holo-tipcard" :style="{ width: `${width}px` }">
         <span class="holo-tipcard-corner tl"></span>

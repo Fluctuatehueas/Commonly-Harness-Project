@@ -36,7 +36,10 @@ let resizeStartWidth = 0
 
 const groups = computed(() => buildGroups(files.files))
 const newCount = computed(
-  () => files.files.filter((file) => files.isNew(props.threadId, file)).length,
+  () =>
+    files.files.filter(
+      (file) => !file.is_dir && files.isNew(props.threadId, file),
+    ).length,
 )
 
 const isMarkdown = computed(() =>
@@ -114,7 +117,12 @@ function isNew(file: FileMeta) {
 }
 
 function groupNewCount(group: FileGroup) {
-  return group.files.filter((file) => isNew(file)).length
+  return group.files.filter((file) => !file.is_dir && isNew(file)).length
+}
+
+/** 分组计数只统计真实文件；空目录仅用于展示结构。 */
+function groupFileCount(group: FileGroup) {
+  return group.files.filter((file) => !file.is_dir).length
 }
 
 function localPath(file: Pick<FileMeta, 'path' | 'origin'>): string {
@@ -256,7 +264,7 @@ onBeforeUnmount(stopResize)
         <header class="group-head">
           <AppIcon name="folder" :size="15" class="group-icon" />
           <span class="group-label">{{ group.label }}</span>
-          <span class="group-count mono">{{ group.files.length }}</span>
+          <span class="group-count mono">{{ groupFileCount(group) }}</span>
           <span v-if="groupNewCount(group)" class="new-tag">本轮 +{{ groupNewCount(group) }}</span>
         </header>
         <div class="group-tree">

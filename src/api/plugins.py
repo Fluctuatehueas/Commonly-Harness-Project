@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import mimetypes
 import os
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
@@ -17,7 +19,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from agent.identity import current_user_id
-from plugin_bus import dsh_import, installer, jobs, storage
+from plugin_bus import dsh_import, installer, jobs, market, storage
 from plugin_bus.errors import PluginError, PluginNotFound
 from plugin_bus.runtime import get_plugin_runtime
 
@@ -116,6 +118,22 @@ class UpdateRequest(BaseModel):
 class DshImportRequest(BaseModel):
     plugin_id: str = Field(..., max_length=64)
     version: str = Field("", max_length=32)
+
+
+class PublishMetadata(BaseModel):
+    """发布表单：只允许覆盖展示/权限类字段，plugin_id/version/runtime 不可改。"""
+
+    name: str | None = Field(None, max_length=120)
+    description: str | None = Field(None, max_length=4000)
+    author_name: str | None = Field(None, max_length=120)
+    author_homepage: str | None = Field(None, max_length=300)
+    license: str | None = Field(None, max_length=120)
+    tags: list[str] | None = None
+    capabilities: list[str] | None = None
+    permissions: list[str] | None = None
+    harness_min: str | None = Field(None, max_length=32)
+    harness_max: str | None = Field(None, max_length=32)
+    changelog: list[Any] | None = None
 
 
 # ============================================================
@@ -313,9 +331,42 @@ async def install_plugin(body: InstallRequest) -> dict[str, Any]:
                 or "该市场条目不可直接安装",
             )
         dist = entry.get("dist") or {}
+        plugin_id = str(entry.get("plugin_id") or body.plugin_id)
+        local_path = str(dist.get("path") or "").strip()
+        if local_path:
+            package_root = Path(local_path)
+            if not package_root.is_absolute():
+                package_root = market.resolve_package_path(local_path)
+            try:
+                package_root.resolve().relative_to(market.market_root())
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=422, detail="市场包路径不在市场仓库内"
+                ) from error
+            job = jobs.create_job(
+                "market-local",
+                plugin_id or package_root.name,
+                user_id=user_id,
+                plugin_id=plugin_id,
+            )
+            _start_job(
+                job,
+                installer.install_directory(
+                    runtime,
+                    package_root,
+                    source="market",
+                    auto_enable=body.auto_enable,
+                    job_id=job["job_id"],
+                    sandbox_provider=lambda: _sandbox_backend(user_id),
+                ),
+            )
+            return {
+                "job_id": job["job_id"],
+                "job": jobs.get_job(user_id, job["job_id"]),
+            }
+
         url = str(dist.get("url") or "")
         sha256 = str(dist.get("sha256") or "")
-        plugin_id = str(entry.get("plugin_id") or body.plugin_id)
         if not url:
             raise HTTPException(status_code=422, detail="市场条目缺少 dist.url")
 
@@ -362,6 +413,198 @@ async def upload_plugin(
         ),
     )
     return {"job_id": job["job_id"], "job": jobs.get_job(user_id, job["job_id"])}
+
+
+# ============================================================
+# 市场发布（作者侧）
+# ============================================================
+
+
+def _invalidate_catalog() -> None:
+    try:
+        from plugin_bus.catalog import get_catalog_service
+
+        get_catalog_service().invalidate()
+    except Exception:
+        logger.debug("刷新插件市场缓存失败", exc_info=True)
+
+
+def _publish_row(row: dict[str, Any]) -> dict[str, Any]:
+    package_path = str(row.get("package_path") or "")
+    try:
+        absolute = str(market.resolve_package_path(package_path))
+    except PluginError:
+        absolute = ""
+    return {
+        "plugin_id": row.get("plugin_id") or "",
+        "version": row.get("version") or "",
+        "name": row.get("name") or "",
+        "description": row.get("description") or "",
+        "author": row.get("author_json") or {},
+        "tags": row.get("tags_json") or [],
+        "capabilities": row.get("capabilities_json") or [],
+        "permissions": row.get("permissions_json") or [],
+        "license": row.get("license") or "",
+        "harness_version": row.get("harness_version_json") or {},
+        "runtime_kind": row.get("runtime_kind") or "",
+        "transport_kind": row.get("transport_kind") or "",
+        "manifest": row.get("manifest_json") or {},
+        "package_path": package_path,
+        "package_path_abs": absolute,
+        "sha256": row.get("sha256") or "",
+        "size_bytes": int(row.get("size_bytes") or 0),
+        "status": row.get("status") or "",
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+    }
+
+
+@router.post("/publish/inspect")
+async def inspect_publish_package(file: UploadFile = File(...)) -> dict[str, Any]:
+    """只解析上传包并返回表单草稿，不落市场目录。"""
+    config = _config()
+    data = await file.read(config.PLUGIN_MAX_PACKAGE_BYTES + 1)
+    if len(data) > config.PLUGIN_MAX_PACKAGE_BYTES:
+        raise HTTPException(status_code=413, detail="插件包超过体积限制")
+    if not (file.filename or "").lower().endswith(".zip"):
+        raise HTTPException(status_code=415, detail="只支持 ZIP 插件包")
+    try:
+        return market.inspect_archive(data, max_bytes=config.PLUGIN_MAX_PACKAGE_BYTES)
+    except PluginError as error:
+        raise _http(error)
+
+
+@router.post("/publish")
+async def publish_plugin(
+    file: UploadFile = File(...),
+    metadata: str = Form("{}"),
+    overwrite: bool = Form(False),
+) -> dict[str, Any]:
+    """上传 ZIP + 表单元数据，落到市场仓库并写发布记录。"""
+    config = _config()
+    data = await file.read(config.PLUGIN_MAX_PACKAGE_BYTES + 1)
+    if len(data) > config.PLUGIN_MAX_PACKAGE_BYTES:
+        raise HTTPException(status_code=413, detail="插件包超过体积限制")
+    if not (file.filename or "").lower().endswith(".zip"):
+        raise HTTPException(status_code=415, detail="只支持 ZIP 插件包")
+
+    try:
+        parsed = json.loads(metadata or "{}")
+    except json.JSONDecodeError as error:
+        raise HTTPException(status_code=422, detail=f"metadata 不是合法 JSON: {error}")
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=422, detail="metadata 必须是 JSON 对象")
+
+    user_id = current_user_id()
+    runtime = get_plugin_runtime(user_id)
+    await runtime.initialize()
+    backend = (
+        await _sandbox_backend(user_id) if config.PLUGIN_SANDBOX_VERIFY else None
+    )
+    try:
+        entry = await market.publish_archive(
+            data,
+            user_id=user_id,
+            metadata=parsed,
+            max_bytes=config.PLUGIN_MAX_PACKAGE_BYTES,
+            overwrite=overwrite,
+            sandbox_backend=backend,
+            verify=config.PLUGIN_SANDBOX_VERIFY,
+        )
+    except PluginError as error:
+        raise _http(error)
+
+    try:
+        await runtime.store.upsert_publish(**entry)
+    except Exception as error:  # noqa: BLE001 - 包已落盘，必须回收避免孤儿
+        market.yank_version(user_id, entry["plugin_id"], entry["version"])
+        logger.exception("写入发布记录失败")
+        raise HTTPException(status_code=500, detail=f"写入发布记录失败: {error}")
+
+    await runtime.store.audit(
+        user_id=user_id,
+        plugin_id=entry["plugin_id"],
+        version=entry["version"],
+        action="publish",
+        result="ok",
+        detail={"sha256": entry["sha256"], "size": entry["size_bytes"]},
+    )
+    _invalidate_catalog()
+    return {"ok": True, "plugin": entry}
+
+
+@router.get("/publish/mine")
+async def list_my_publishes() -> dict[str, Any]:
+    runtime = _runtime()
+    await runtime.initialize()
+    rows = await runtime.store.list_publish(current_user_id())
+    return {"items": [_publish_row(row) for row in rows]}
+
+
+@router.put("/publish/{plugin_id}/{version}")
+async def update_published_plugin(
+    plugin_id: str,
+    version: str,
+    body: PublishMetadata,
+) -> dict[str, Any]:
+    user_id = current_user_id()
+    runtime = _runtime()
+    await runtime.initialize()
+    try:
+        entry = market.update_metadata(
+            user_id, plugin_id, version, body.model_dump(exclude_none=True)
+        )
+    except PluginError as error:
+        raise _http(error)
+    await runtime.store.upsert_publish(**entry)
+    await runtime.store.audit(
+        user_id=user_id,
+        plugin_id=plugin_id,
+        version=version,
+        action="publish_update",
+        result="ok",
+    )
+    _invalidate_catalog()
+    return {"ok": True, "plugin": entry}
+
+
+@router.delete("/publish/{plugin_id}/{version}")
+async def yank_published_version(plugin_id: str, version: str) -> dict[str, Any]:
+    user_id = current_user_id()
+    runtime = _runtime()
+    await runtime.initialize()
+    if not market.yank_version(user_id, plugin_id, version):
+        raise HTTPException(status_code=404, detail="市场中没有该版本")
+    await runtime.store.delete_publish(user_id, plugin_id, version)
+    await runtime.store.audit(
+        user_id=user_id,
+        plugin_id=plugin_id,
+        version=version,
+        action="publish_yank",
+        result="ok",
+    )
+    _invalidate_catalog()
+    return {"ok": True}
+
+
+@router.delete("/publish/{plugin_id}")
+async def yank_published_plugin(plugin_id: str) -> dict[str, Any]:
+    user_id = current_user_id()
+    runtime = _runtime()
+    await runtime.initialize()
+    versions = market.yank_plugin(user_id, plugin_id)
+    if not versions:
+        raise HTTPException(status_code=404, detail="市场中没有该插件")
+    await runtime.store.delete_publish(user_id, plugin_id)
+    await runtime.store.audit(
+        user_id=user_id,
+        plugin_id=plugin_id,
+        action="publish_yank_all",
+        result="ok",
+        detail={"versions": versions},
+    )
+    _invalidate_catalog()
+    return {"ok": True, "versions": versions}
 
 
 @router.post("/dsh/import", status_code=202)

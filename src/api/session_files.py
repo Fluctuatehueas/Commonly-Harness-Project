@@ -4,8 +4,8 @@
 - 项目会话：同时列本机项目目录与沙箱目录 ``/workspace/{project_id}/``；
   文件带 ``origin``（``project`` / ``sandbox``），预览与下载需按来源请求。
 
-项目目录扫描会跳过 ``.git`` / ``node_modules`` / ``.venv`` 等目录，并限制
-单次返回数量，避免把大型仓库全部塞进抽屉。
+项目目录扫描会跳过 ``.git`` / ``node_modules`` / ``.venv`` 等目录，并完整返回
+本机项目文件（不截断）；沙箱目录单次返回数量仍有限制，避免一次性拉取过多远端条目。
 """
 
 from __future__ import annotations
@@ -35,7 +35,8 @@ from api.agent_loader import agent_loader
 
 
 router = APIRouter()
-MAX_FILES = 500
+# 沙箱需要逐条 stat 且通过远端请求，保留单次上限；本机项目文件不限制数量。
+MAX_SANDBOX_FILES = 500
 MAX_PREVIEW_BYTES = 10 * 1024 * 1024
 FileOrigin = Literal["project", "sandbox"]
 
@@ -142,7 +143,7 @@ def _list_sync(sandbox: Any, root: str) -> list[dict[str, Any]]:
     # 先按路径排序再截断，保证返回的一定是展示出来的那批文件；
     # 只对这批文件取 size，避免给上万条匹配发一条超长命令。
     absolute_paths.sort()
-    absolute_paths = absolute_paths[:MAX_FILES]
+    absolute_paths = absolute_paths[:MAX_SANDBOX_FILES]
     sizes = _sandbox_sizes(sandbox, absolute_paths)
     for absolute in absolute_paths:
         entries.append(
@@ -157,7 +158,11 @@ def _list_sync(sandbox: Any, root: str) -> list[dict[str, Any]]:
 
 
 def _list_project_sync(root: Path) -> list[dict[str, Any]]:
-    """扫描本机项目目录，返回相对路径文件清单（跳过忽略目录）。"""
+    """扫描本机项目目录，返回相对路径文件清单（跳过忽略目录）。
+
+    空目录也会作为 ``is_dir`` 条目返回，保证 ``.commonharness/limits`` 这类
+    只有约定含义、暂时没有文件的目录仍能在抽屉里看到。
+    """
     entries: list[dict[str, Any]] = []
     try:
         walker = os.walk(root)
@@ -165,6 +170,25 @@ def _list_project_sync(root: Path) -> list[dict[str, Any]]:
             dirnames[:] = [
                 name for name in dirnames if name.lower() not in IGNORED_NAMES
             ]
+            if not dirnames and not filenames:
+                try:
+                    relative_dir = Path(dirpath).relative_to(root).as_posix()
+                    stat = Path(dirpath).stat()
+                except (OSError, ValueError):
+                    continue
+                if relative_dir != ".":
+                    entries.append(
+                        {
+                            "path": f"/{relative_dir}",
+                            "size": 0,
+                            "modified_at": datetime.fromtimestamp(
+                                stat.st_mtime, tz=timezone.utc
+                            ).isoformat(),
+                            "origin": "project",
+                            "is_dir": True,
+                        }
+                    )
+                continue
             for name in filenames:
                 file_path = Path(dirpath) / name
                 try:
@@ -180,10 +204,9 @@ def _list_project_sync(root: Path) -> list[dict[str, Any]]:
                             stat.st_mtime, tz=timezone.utc
                         ).isoformat(),
                         "origin": "project",
+                        "is_dir": False,
                     }
                 )
-                if len(entries) >= MAX_FILES:
-                    return entries
     except OSError:
         return entries
     return entries

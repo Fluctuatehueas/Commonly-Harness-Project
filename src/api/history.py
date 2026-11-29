@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from datetime import datetime
 from typing import Any
@@ -28,6 +29,14 @@ from agent.schema import (
     SessionUpdateRequest,
 )
 from agent.time_context import message_timestamp, parse_iso, strip_time_tags
+from agent.quick_options import strip_marker_block
+from agent.message_meta_store import (
+    delete_thread_meta,
+    message_meta_map_for_thread,
+)
+from agent.tool_kind import classify_tool
+
+logger = logging.getLogger(__name__)
 from agent.tools.async_sandbox_tools import START_ASYNC_TASK_TOOL_NAME
 from api.agent_loader import agent_loader
 from api.async_tasks import extract_async_task_id
@@ -169,6 +178,7 @@ def serialize_messages(
     messages: list[Any],
     usage_by_message: dict[str, dict[str, int]] | None = None,
     feedback_by_message: dict[str, str] | None = None,
+    meta_by_message: dict[str, dict[str, Any]] | None = None,
 ) -> list[Message]:
     """将 checkpoint 消息转换为与 SSE 流式过程一致的前端展示消息。
 
@@ -202,6 +212,8 @@ def serialize_messages(
         if role == "assistant":
             # 旧版本把时间标记写进正文，历史回放时一并清除，气泡时间由前端展示。
             content = strip_time_tags(_strip_self_check_header(content))
+            # 快捷选项标记块属于前端交互，不进入历史正文。
+            content = strip_marker_block(content)
             # AIMessage 可同时携带文本和工具调用，必须先保留文本的原始顺序。
             source = str(additional_kwargs.get("source", "main"))
             # 思考内容先于同一条 AI 消息的正文与工具调用到达，历史也按同样顺序回放。
@@ -220,6 +232,8 @@ def serialize_messages(
                 # 子 Agent 自身的文本是内部执行记录，用户历史只展示主 Agent 交付。
                 if source != "main":
                     continue
+                message_key = str(_message_value(message, "id", "") or "")
+                meta = (meta_by_message or {}).get(message_key) or {}
                 serialized.append(
                     Message(
                         id=str(_message_value(message, "id", None) or f"message-{index}"),
@@ -228,6 +242,8 @@ def serialize_messages(
                         source=source,
                         async_task_id=additional_kwargs.get("async_task_id"),
                         created_at=_message_created_at(message),
+                        quick_options=meta.get("quick_options") or None,
+                        privacy=meta.get("privacy") or None,
                         tokens=(
                             usage_by_message.get(
                                 str(_message_value(message, "id", "") or "")
@@ -252,12 +268,15 @@ def serialize_messages(
                 tool_name = str(call.get("name", "tool"))
                 is_delegation = tool_name in {"task", START_ASYNC_TASK_TOOL_NAME}
                 subagent_name = _task_subagent_name(call.get("args")) if is_delegation else None
+                kind_info = classify_tool(tool_name, call.get("args"))
                 # task 是主 Agent 与隔离子 Agent 的边界。
                 # 历史中将其保留为委派记录，而不是伪装成普通工具调用。
                 tool_message = Message(
                     id=call_id,
                     role="delegation" if is_delegation else "tool",
                     tool_name=tool_name,
+                    tool_kind=kind_info.get("kind", "tool"),
+                    tool_resource=kind_info.get("resource", ""),
                     # 子任务仅暴露面向用户的任务摘要；普通工具仍保留实际参数。
                     content=_task_description(call.get("args")) if is_delegation else "",
                     args="" if is_delegation else str(call.get("args", "")),
@@ -274,11 +293,15 @@ def serialize_messages(
             tool_message = tool_messages.get(call_id)
             tool_status = "error" if _message_value(message, "status") == "error" else "done"
             if tool_message is None:
+                orphan_name = str(_message_value(message, "name", "tool"))
+                orphan_kind = classify_tool(orphan_name)
                 serialized.append(
                     Message(
                         id=call_id or f"message-{index}",
                         role="tool",
-                        tool_name=str(_message_value(message, "name", "tool")),
+                        tool_name=orphan_name,
+                        tool_kind=orphan_kind.get("kind", "tool"),
+                        tool_resource=orphan_kind.get("resource", ""),
                         text=content,
                         tool_status=tool_status,
                         source="main",
@@ -492,12 +515,17 @@ async def get_session_messages(
         if entry.get("message_id")
     }
     feedback_by_message = await agent_loader.get_thread_feedback(user_id, thread_id)
+    store = await agent_loader.get_store()
+    meta_by_message = await message_meta_map_for_thread(
+        store, user_id=user_id, thread_id=thread_id
+    )
     return SessionMessagesResponse(
         thread_id=thread_id,
         messages=serialize_messages(
             list(state.values.get("messages", [])),
             usage_by_message,
             feedback_by_message,
+            meta_by_message,
         ),
         interrupt=(
             serialize_interrupt(interrupts[0], thread_id) if interrupts else None
@@ -552,6 +580,11 @@ async def delete_session(
     # 与读取接口使用同一所有权校验，防止跨用户删除已知的 thread_id。
     await agent_loader.require_session(user_id, thread_id, allow_archived=True)
     await agent_loader.delete_session(user_id, thread_id)
+    try:
+        store = await agent_loader.get_store()
+        await delete_thread_meta(store, user_id=user_id, thread_id=thread_id)
+    except Exception:
+        logger.warning("清理会话消息元数据失败：%s", thread_id, exc_info=True)
     return DeleteSessionResponse(success=True)
 
 

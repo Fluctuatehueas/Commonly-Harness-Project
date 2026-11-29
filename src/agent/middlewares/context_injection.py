@@ -9,6 +9,35 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.messages import SystemMessage
 
 from agent.project_context import current_project_optional
+from agent.project_files import (
+    list_project_skills,
+    load_limits,
+    load_preferences,
+    render_constraints,
+    render_project_skill_index,
+)
+
+# 项目约束/偏好/技能索引按目录内容 mtime 做进程内缓存，避免每次模型调用都读盘。
+_PROJECT_FILES_CACHE: dict[str, tuple[tuple[float, ...], str]] = {}
+
+
+def _tree_mtime(path: Any) -> float:
+    """返回目录树下最新的 mtime；文件内容修改也能触发缓存失效。"""
+    try:
+        latest = path.stat().st_mtime
+    except OSError:
+        return 0.0
+    if not path.is_dir():
+        return latest
+    try:
+        for child in path.rglob("*"):
+            try:
+                latest = max(latest, child.stat().st_mtime)
+            except OSError:
+                continue
+    except OSError:
+        return latest
+    return latest
 
 
 class ContextInjectionMiddleware(AgentMiddleware):
@@ -59,6 +88,49 @@ class ContextInjectionMiddleware(AgentMiddleware):
             )
         return "\n".join(lines)
 
+    @staticmethod
+    def _project_files_notice() -> str | None:
+        """注入 .commonharness 的约束摘要、偏好与项目技能索引。"""
+        project = current_project_optional()
+        if (
+            project is None
+            or project.kind != "project"
+            or project.root is None
+        ):
+            return None
+        root = project.root
+        base = root / ".commonharness"
+        signature = tuple(_tree_mtime(base / name) for name in ("limits", "preferences", "skills"))
+        cache_key = str(root)
+        cached = _PROJECT_FILES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return cached[1] or None
+
+        sections: list[str] = []
+        try:
+            limits = load_limits(root)
+            table = render_constraints(limits)
+            if table:
+                sections.append(table)
+            preferences = load_preferences(root)
+            if preferences:
+                sections.append(
+                    "## 项目偏好（与用户偏好同级）\n"
+                    f"来源：`/.commonharness/preferences/{preferences['name']}`\n"
+                    f"{preferences['text']}"
+                )
+            skills = list_project_skills(root)
+            skill_index = render_project_skill_index(skills)
+            if skill_index:
+                sections.append(skill_index)
+        except Exception:
+            # 项目文件异常不影响对话，按无注入处理。
+            return None
+
+        notice = "\n\n".join(sections)
+        _PROJECT_FILES_CACHE[cache_key] = (signature, notice)
+        return notice or None
+
     def _inject_context(self, request: ModelRequest) -> ModelRequest:
         """返回包含运行时上下文的模型请求，不修改持久化消息历史。"""
         runtime = request.runtime
@@ -67,6 +139,7 @@ class ContextInjectionMiddleware(AgentMiddleware):
             for notice in (
                 self._context_notice(getattr(runtime, "context", None)),
                 self._project_notice(),
+                self._project_files_notice(),
             )
             if notice
         ]

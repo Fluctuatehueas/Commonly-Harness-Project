@@ -5,9 +5,12 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowUpBold,
   Document,
+  Microphone,
   Plus,
 } from '@element-plus/icons-vue'
 import CommandComposer from '@/components/chat/CommandComposer.vue'
+import VoiceRecordingBar from '@/components/chat/VoiceRecordingBar.vue'
+import { SpeechSession } from '@/utils/speech'
 import CommandTerminal from '@/components/chat/CommandTerminal.vue'
 import BindingBar, { type BindingChip } from '@/components/chat/BindingBar.vue'
 import { parseInput } from '@/commands/parser'
@@ -642,10 +645,80 @@ function toggleWebSearch(value: boolean): void {
   void settings.setWebSearch(value)
 }
 
+function toggleQuickOptions(value: boolean): void {
+  void settings.setQuickOptions(value)
+}
+
 function sendSuggestion(text: string): void {
   draft.value = text
   void submit()
 }
+
+/** 快捷选项右侧按钮：只回填输入框，不立即发送。 */
+function fillComposer(text: string): void {
+  draft.value = text
+  composerEl.value?.setValue(text)
+  void nextTick(() => composerEl.value?.focus())
+}
+
+// ---------- 语音识别 ----------
+const speech = new SpeechSession()
+const speechRecording = ref(false)
+const speechBusy = ref(false)
+const speechStopping = ref(false)
+
+function applySpeechText(text: string): void {
+  draft.value = text
+  composerEl.value?.setValue(text)
+}
+
+async function toggleSpeech(): Promise<void> {
+  if (speechBusy.value) return
+  if (speechRecording.value) {
+    speechBusy.value = true
+    speechStopping.value = true
+    try {
+      applySpeechText(await speech.stop())
+    } finally {
+      speechBusy.value = false
+      speechStopping.value = false
+      speechRecording.value = false
+    }
+    return
+  }
+  speechBusy.value = true
+  try {
+    await speech.start({
+      onPartial: applySpeechText,
+      onFinal: applySpeechText,
+      onError: (message) => ElMessage.error(message),
+      onStateChange: (recording) => {
+        speechRecording.value = recording
+      },
+    })
+    if (!speechRecording.value) await speech.stop()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '语音识别启动失败')
+    speech.cancel()
+    speechRecording.value = false
+    speechStopping.value = false
+  } finally {
+    speechBusy.value = false
+  }
+}
+
+/** 右侧圆形按钮：录音中为停止录音，否则中止当前生成。 */
+function stopPrimary(): void {
+  if (speechRecording.value) {
+    void toggleSpeech()
+    return
+  }
+  chat.stop()
+}
+
+onBeforeUnmount(() => {
+  speech.cancel()
+})
 
 // 归档会话只读：仍可回看聊天记录，但不再向 Agent 发送消息（与对话页一致）。
 const archivedActive = computed(() =>
@@ -666,6 +739,7 @@ interface TurnView {
   user: ChatMsg | null
   process: ChatMsg[]
   final: ChatMsg | null
+  privacy: ChatMsg['privacy'] | null
   interrupt: ChatMsg | null
   notes: ChatMsg[]
   terminated: ChatMsg | null
@@ -697,6 +771,7 @@ const turns = computed<TurnView[]>(() => {
     user,
     process: [],
     final: null,
+    privacy: null,
     interrupt: null,
     notes: [],
     terminated: null,
@@ -710,6 +785,10 @@ const turns = computed<TurnView[]>(() => {
       current.final = last
       current.process = current.process.slice(0, -1)
     }
+    current.privacy =
+      current.final?.privacy ||
+      current.process.find((msg) => Boolean(msg.privacy))?.privacy ||
+      null
     result.push(current)
     current = null
   }
@@ -1470,6 +1549,33 @@ onBeforeUnmount(() => {
                     <AppIcon name="refresh" :size="13" />
                   </button>
                 </div>
+                <div v-if="turn.privacy" class="privacy-notice">
+                  <AppIcon name="shield" :size="12" />
+                  <span>{{ turn.privacy.message }}</span>
+                </div>
+                <div
+                  v-if="turn.final.quickOptions?.length && !turn.final.streaming && turnIndex === turns.length - 1"
+                  class="quick-options"
+                >
+                  <button
+                    v-for="option in turn.final.quickOptions"
+                    :key="option"
+                    class="quick-option"
+                    type="button"
+                    :disabled="archivedActive || chat.sending"
+                    @click="sendSuggestion(option)"
+                  >
+                    <span class="quick-option-text">{{ option }}</span>
+                    <span
+                      class="quick-option-insert"
+                      title="加入输入框"
+                      role="button"
+                      @click.stop="fillComposer(option)"
+                    >
+                      <AppIcon name="edit" :size="11" />
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1541,11 +1647,16 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
+          <VoiceRecordingBar
+            v-if="speechRecording || speechStopping"
+            :state="speechRecording ? 'recording' : 'transcribing'"
+          />
+
           <CommandComposer
             ref="composerEl"
             v-model="draft"
             :disabled="chat.sending || chat.compacting"
-            placeholder="输入消息，/ 唤起命令；Enter 发送"
+            :placeholder="speechRecording ? ' ' : '输入消息，/ 唤起命令；Enter 发送'"
             @submit="submit"
           />
 
@@ -1601,6 +1712,15 @@ onBeforeUnmount(() => {
                       @update:model-value="(v: string | number | boolean) => toggleWebSearch(v === true)"
                     />
                   </label>
+                  <label class="composer-pop-row">
+                    <span>快捷选项</span>
+                    <el-switch
+                      :model-value="settings.quickOptions"
+                      size="small"
+                      :disabled="chat.sending || settings.saving"
+                      @update:model-value="(v: string | number | boolean) => toggleQuickOptions(v === true)"
+                    />
+                  </label>
                 </div>
               </Transition>
             </div>
@@ -1609,13 +1729,26 @@ onBeforeUnmount(() => {
             <CurrentAgentPicker :disabled="archivedActive" />
 
             <span class="composer-spacer"></span>
-            <span class="composer-hint">Enter 发送</span>
+            <span v-if="!speechRecording" class="composer-hint">Enter 发送</span>
             <button
-              v-if="chat.sending"
-              class="composer-send is-stop"
+              class="composer-tool speech-tool"
+              :class="{ active: speechRecording }"
               type="button"
-              title="中止"
-              @click="chat.stop()"
+              :disabled="chat.sending || chat.compacting || speechBusy"
+              :title="speechRecording ? '停止录音并转写' : '语音输入'"
+              @click="toggleSpeech"
+            >
+              <span v-if="speechBusy" class="attach-spin"></span>
+              <el-icon v-else><Microphone /></el-icon>
+            </button>
+            <button
+              v-if="chat.sending || speechRecording"
+              class="composer-send"
+              :class="speechRecording ? 'is-recording' : 'is-stop'"
+              type="button"
+              :disabled="speechBusy"
+              :title="speechRecording ? '停止并转写' : '中止'"
+              @click="stopPrimary"
             >
               <span class="stop-square"></span>
             </button>
@@ -1624,7 +1757,7 @@ onBeforeUnmount(() => {
               class="composer-send"
               type="button"
               title="发送"
-              :disabled="(!draft.trim() && pendingFiles.length === 0) || uploading || chat.compacting"
+              :disabled="(!draft.trim() && pendingFiles.length === 0) || uploading || chat.compacting || speechBusy"
               @click="submit"
             >
               <el-icon><ArrowUpBold /></el-icon>
@@ -2413,6 +2546,118 @@ onBeforeUnmount(() => {
 }
 
 /* 回答气泡底部：时间 + 复制 / 赞同 / 不赞同 / 重试 */
+/* 隐私风险提示：回答下方一行温和提醒 */
+.privacy-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 186, 92, 0.34);
+  border-radius: 8px;
+  background: rgba(255, 186, 92, 0.08);
+  color: #ffcf8a;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+/* 快捷选项：胶囊按钮，右侧小按钮回填输入框 */
+.quick-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.quick-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--bg-card);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.quick-option:hover:not(:disabled) {
+  border-color: rgba(53, 224, 255, 0.45);
+  color: var(--text-1);
+  background: rgba(53, 224, 255, 0.06);
+}
+
+.quick-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.quick-option-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-option-insert {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--text-3);
+}
+
+.quick-option-insert:hover {
+  color: var(--accent-cyan);
+  background: var(--bg-hover);
+}
+
+/* 语音输入：录音中的麦克风与停止键，风格对齐 ChatGPT */
+.speech-tool.active {
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.38);
+  background: rgba(255, 255, 255, 0.14);
+  animation: microphone-ring 1.8s ease-out infinite;
+}
+
+@keyframes microphone-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.28);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(255, 255, 255, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0);
+  }
+}
+
+.composer-send.is-recording {
+  color: #0b0f14;
+  background: #f5f7fa;
+  box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.35);
+  animation: recording-send-pulse 1.8s ease-out infinite;
+}
+
+.composer-send.is-recording:hover {
+  background: #ffffff;
+}
+
+@keyframes recording-send-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.32);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(255, 255, 255, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0);
+  }
+}
+
 .msg-meta {
   display: flex;
   align-items: center;

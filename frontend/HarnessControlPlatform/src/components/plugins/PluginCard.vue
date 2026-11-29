@@ -173,24 +173,51 @@ const displayVersion = computed(
 <style scoped>
 .plugin-card {
   position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 14px 16px;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  background: var(--bg-card);
+  /* 半透明卡片：让页面星空背景透出来 */
+  background: rgba(10, 16, 30, 0.42);
+  background: color-mix(in srgb, var(--bg-card) 42%, transparent);
   min-height: 190px;
+  overflow: hidden;
   transition:
     border-color 0.16s ease,
     background 0.16s ease;
+}
+.plugin-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 0.65;
+  background-image:
+    radial-gradient(1px 1px at 12% 18%, rgba(255, 255, 255, 0.75), transparent 100%),
+    radial-gradient(1px 1px at 72% 30%, rgba(255, 255, 255, 0.5), transparent 100%),
+    radial-gradient(1.5px 1.5px at 38% 68%, rgba(190, 215, 255, 0.55), transparent 100%),
+    radial-gradient(1px 1px at 86% 76%, rgba(255, 255, 255, 0.6), transparent 100%),
+    radial-gradient(1px 1px at 22% 88%, rgba(255, 255, 255, 0.35), transparent 100%),
+    radial-gradient(2px 2px at 58% 12%, rgba(150, 195, 255, 0.4), transparent 100%);
+  background-size:
+    150px 150px,
+    190px 190px,
+    230px 230px,
+    170px 170px,
+    210px 210px,
+    260px 260px;
 }
 .plugin-card.clickable {
   cursor: pointer;
 }
 .plugin-card:hover {
   border-color: var(--line-strong);
-  background: var(--bg-card-hover);
+  background: rgba(18, 28, 48, 0.62);
+  background: color-mix(in srgb, var(--bg-card-hover) 68%, transparent);
 }
 .plugin-card.disabled {
   opacity: 0.72;

@@ -49,6 +49,8 @@ const ownAgent = computed(() => {
 const effectiveAgent = computed(() => ownAgent.value || props.agentName || '')
 
 const skill = computed(() => msg.value.kind === 'tool' && msg.value.category === 'skill')
+const mcp = computed(() => msg.value.kind === 'tool' && msg.value.category === 'mcp')
+const plugin = computed(() => msg.value.kind === 'tool' && msg.value.category === 'plugin')
 const delegation = computed(
   () => msg.value.kind === 'tool' && msg.value.category === 'delegation',
 )
@@ -68,6 +70,8 @@ const icon = computed<IconName>(() => {
   if (msg.value.kind === 'assistant') return 'message'
   if (msg.value.kind === 'interrupt') return 'shield'
   if (skill.value) return 'sparkles'
+  if (mcp.value) return 'server'
+  if (plugin.value) return 'plug'
   if (delegation.value) return 'users'
   return 'wrench'
 })
@@ -87,7 +91,9 @@ const label = computed(() => {
   if (value.kind === 'interrupt') {
     return value.interruptType === 'hitl_approval' ? '人工审批' : '人工介入'
   }
-  if (skill.value) return `使用技能 ${value.toolName || 'skill'}`
+  if (skill.value) return `使用技能 ${value.toolResource || value.toolName || 'skill'}`
+  if (mcp.value) return `调用 MCP ${value.toolResource || value.toolName || 'mcp'}`
+  if (plugin.value) return `调用插件 ${value.toolResource || value.toolName || 'plugin'}`
   if (delegation.value) {
     // 委派节点必须点名"派给谁"，不能让用户看到原始的 task 工具名。
     return `委派 ${displayAgent(value.subagentName) || effectiveAgent.value || '子智能体'}`

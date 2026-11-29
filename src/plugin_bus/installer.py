@@ -252,6 +252,44 @@ async def _install_extracted(
             )
 
 
+async def install_directory(
+    runtime: PluginRuntime,
+    package_root: str | Path,
+    *,
+    source: str = "market",
+    auto_enable: bool = True,
+    job_id: str = "",
+    sandbox_backend: Any | None = None,
+    sandbox_provider: Callable[[], Awaitable[Any]] | None = None,
+) -> dict[str, Any]:
+    """从本地目录安装（本机市场仓库），复用与 ZIP 相同的扫描/试运行/落盘流程。"""
+    root = Path(package_root)
+    manifest = load_manifest(root / "manifest.json", source=source)
+    digest = _directory_digest(root)
+    await _install_extracted(
+        runtime,
+        manifest=manifest,
+        package_root=root,
+        digest=digest,
+        source=source,
+        auto_enable=auto_enable,
+        job_id=job_id,
+        sandbox_backend=sandbox_backend,
+        sandbox_provider=sandbox_provider,
+    )
+    return await runtime.detail(manifest.plugin_id)
+
+
+def _directory_digest(root: Path) -> str:
+    """按相对路径排序计算目录摘要，与市场 publish.json 的算法一致。"""
+    digest = hashlib.sha256()
+    for path in sorted(item for item in root.rglob("*") if item.is_file()):
+        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
 async def install_from_url(
     runtime: PluginRuntime,
     url: str,
@@ -339,4 +377,4 @@ async def register_remote(
     return await runtime.detail(manifest.plugin_id)
 
 
-__all__ = ["install_archive", "install_from_url", "register_remote"]
+__all__ = ["install_archive", "install_directory", "install_from_url", "register_remote"]

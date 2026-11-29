@@ -10,7 +10,21 @@ import { currentUser } from '@/api/identity'
 import type { ContextFile } from '@/api/context'
 import type { ExecutionStepView, StepTrace } from '@/api/taskflow'
 
-export type ToolCategory = 'tool' | 'skill' | 'delegation'
+export type ToolCategory = 'tool' | 'skill' | 'delegation' | 'mcp' | 'plugin'
+
+export interface PrivacyCategory {
+  category: string
+  label: string
+  count: number
+  samples?: string[]
+  hint?: string
+}
+
+export interface PrivacySummary {
+  risk: boolean
+  message?: string
+  categories?: PrivacyCategory[]
+}
 
 export interface MessageTokens {
   input: number
@@ -64,6 +78,9 @@ export interface ChatMsg {
   toolCallId?: string
   toolName?: string
   category?: ToolCategory
+  // 后端标注的工具来源与所属资源（技能名 / MCP 服务 / 插件工具）
+  toolKind?: ToolCategory
+  toolResource?: string
   args?: string
   result?: string
   status?: 'calling' | 'done' | 'error'
@@ -113,6 +130,10 @@ export interface ChatMsg {
   schedWarnings?: string[]
   // 用户对这条最终回答的最新反馈；刷新后由历史接口回填
   feedback?: 'like' | 'dislike' | null
+  // 每轮回答后的快捷选项；点击直接发送，右侧按钮回填输入框
+  quickOptions?: string[]
+  // 本轮隐私风险提示（脱敏摘要）；刷新后由历史接口回填
+  privacy?: PrivacySummary
   // ---------- 仅渲染的流程标记 ----------
   markerType?: 'experience' | 'taskflow'
   markerItems?: { id: string; name: string; rule?: string }[]
@@ -293,7 +314,10 @@ function restoreRetryBackup(state: ThreadChat) {
 let seq = 0
 const uid = (prefix: string) => `${prefix}-${Date.now()}-${seq++}`
 
-function categoryOf(name: string): ToolCategory {
+function categoryOf(name: string, kind?: string): ToolCategory {
+  if (kind === 'skill' || kind === 'mcp' || kind === 'plugin' || kind === 'delegation') {
+    return kind
+  }
   if (SKILL_TOOLS.has(name)) return 'skill'
   if (DELEGATION_TOOLS.has(name)) return 'delegation'
   return 'tool'
@@ -466,6 +490,25 @@ export const useChatStore = defineStore('chat', () => {
 
   function findTool(state: ThreadChat, toolCallId: string) {
     return state.messages.find((m) => m.kind === 'tool' && m.toolCallId === toolCallId)
+  }
+
+  /**
+   * 当前轮次的助手消息：只从最后一条用户消息之后查找。
+   * 快捷选项 / 隐私提示不能回退挂到上一轮，否则会出现“旧轮也带提示”的错觉。
+   */
+  function currentTurnAssistant(state: ThreadChat): ChatMsg | undefined {
+    let lastUser = -1
+    for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+      if (state.messages[i]?.kind === 'user') {
+        lastUser = i
+        break
+      }
+    }
+    for (let i = state.messages.length - 1; i > lastUser; i -= 1) {
+      const message = state.messages[i]
+      if (message?.kind === 'assistant') return message
+    }
+    return undefined
   }
 
   /**
@@ -942,12 +985,15 @@ export const useChatStore = defineStore('chat', () => {
         break
       case 'tool_start': {
         state.thinking = false
+        const kind = evt.tool_kind ? String(evt.tool_kind) : undefined
         state.messages.push({
           id: uid('t'),
           kind: 'tool',
           toolCallId: String(evt.tool_call_id),
           toolName: String(evt.tool_name || 'tool'),
-          category: categoryOf(String(evt.tool_name || '')),
+          category: categoryOf(String(evt.tool_name || ''), kind),
+          toolKind: kind as ToolCategory | undefined,
+          toolResource: evt.tool_resource ? String(evt.tool_resource) : undefined,
           args: '',
           result: '',
           status: 'calling',
@@ -962,6 +1008,11 @@ export const useChatStore = defineStore('chat', () => {
         const tool = findTool(state, String(evt.tool_call_id))
         if (tool) {
           tool.args = (tool.args || '') + String(evt.args || '')
+          if (evt.tool_kind) {
+            tool.toolKind = String(evt.tool_kind) as ToolCategory
+            tool.category = categoryOf(tool.toolName || '', String(evt.tool_kind))
+          }
+          if (evt.tool_resource) tool.toolResource = String(evt.tool_resource)
           // 委派节点在 tool_start 时还不知道目标，参数拼全后补上。
           if (tool.category === 'delegation' && !tool.subagentName) {
             const target = delegationTarget(tool.args)
@@ -1293,6 +1344,23 @@ export const useChatStore = defineStore('chat', () => {
         applySchedulerEvent(evt, state)
         break
       }
+      case 'quick_options': {
+        const options = Array.isArray(evt.options)
+          ? evt.options.map((item) => String(item)).filter(Boolean).slice(0, 4)
+          : []
+        if (!options.length) break
+        // 只挂到本轮助手消息；不回退到上一轮。
+        const target = currentTurnAssistant(state)
+        if (target) target.quickOptions = options
+        break
+      }
+      case 'privacy_alert': {
+        const privacy = evt.privacy as PrivacySummary | undefined
+        if (!privacy || !privacy.risk) break
+        const target = currentTurnAssistant(state)
+        if (target) target.privacy = privacy
+        break
+      }
       case 'done': {
         state.terminalSeen = true
         if (typeof evt.round_limit === 'number') {
@@ -1594,6 +1662,10 @@ export const useChatStore = defineStore('chat', () => {
       attachments,
       agentId: selectedAgentId.value,
       at: Date.now(),
+    }
+    // 新一轮开始：旧轮快捷选项立即清除；隐私提示保留在命中的旧轮下方。
+    for (const item of state.messages) {
+      if (item.kind === 'assistant') item.quickOptions = undefined
     }
     state.messages.push(userMsg)
     state.activeTurnKey = userMsg.id

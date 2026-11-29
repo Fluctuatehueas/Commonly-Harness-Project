@@ -5,7 +5,8 @@
 - 文件根不再固定为全局工作区，而是随每轮对话的 ``ProjectContext`` 变化；
 - 不提供任何本机执行能力，``execute`` 只转发沙箱，未配置沙箱时直接失败；
 - 写入不做扩展名黑名单，项目是用户真实目录，允许写入代码与脚本；
-- ``.commonharness`` 是保留目录，Agent 不可读写。
+- ``.commonharness`` 只开放约定子目录（limits / preferences / version /
+  skills / plugins），``project.json`` 仍不可读写。
 """
 
 from __future__ import annotations
@@ -39,7 +40,12 @@ from agent.project_context import (
 )
 from agent.project_marker import MARKER_DIRNAME
 
-RESERVED_MESSAGE = ".commonharness 是系统保留目录，Agent 不可读写"
+RESERVED_MESSAGE = ".commonharness 只允许访问 limits / preferences / version / skills / plugins"
+
+# 对 Agent 开放的项目级约定子目录；project.json 与未知子目录仍然隐藏。
+ALLOWED_HARNESS_SUBDIRS = frozenset(
+    {"limits", "preferences", "version", "skills", "plugins"}
+)
 
 _MAX_FILE_SIZE_MB = 10
 
@@ -52,17 +58,26 @@ IGNORED_NAMES = frozenset(
         "dist",
         "build",
         "__pycache__",
-        MARKER_DIRNAME,
     }
 )
 
 
 def _is_ignored(path: str) -> bool:
-    """判断路径是否落在内置忽略目录内。"""
-    return any(
-        part.lower() in IGNORED_NAMES
-        for part in PurePosixPath(str(path)).parts
-    )
+    """判断路径是否落在内置忽略目录或 .commonharness 非公开区域。"""
+    parts = PurePosixPath(str(path)).parts
+    if any(part.lower() in IGNORED_NAMES for part in parts):
+        return True
+    for index, part in enumerate(parts):
+        if part.lower() != MARKER_DIRNAME:
+            continue
+        # project.json 与未知子目录不展示；允许子目录本身和其内容。
+        rest = parts[index + 1 :]
+        if not rest:
+            return False
+        if rest[0].lower() == "project.json":
+            return True
+        return rest[0].lower() not in ALLOWED_HARNESS_SUBDIRS
+    return False
 
 
 class ProjectFilesBackend(FilesystemBackend):
@@ -82,15 +97,22 @@ class ProjectFilesBackend(FilesystemBackend):
         return project.root
 
     def _resolve_path(self, key: str) -> Path:
-        """解析虚拟路径，并拒绝保留目录。"""
+        """解析虚拟路径，并拒绝保留区外的 .commonharness 路径。"""
         full = super()._resolve_path(key)
         root = self.cwd
         try:
             relative = full.relative_to(root)
         except ValueError as error:
             raise ValueError("路径越出项目目录") from error
-        if relative.parts and relative.parts[0].lower() == MARKER_DIRNAME:
-            raise ValueError(RESERVED_MESSAGE)
+        parts = relative.parts
+        if parts and parts[0].lower() == MARKER_DIRNAME:
+            if len(parts) < 2:
+                # 允许列目录本身；写入 .commonharness 目录会被文件系统拒绝。
+                return full
+            if parts[1].lower() == "project.json":
+                raise ValueError("project.json 是系统标记文件，Agent 不可读写")
+            if parts[1].lower() not in ALLOWED_HARNESS_SUBDIRS:
+                raise ValueError(RESERVED_MESSAGE)
         return full
 
     def _write_error(self) -> str | None:

@@ -8,6 +8,9 @@ import type {
   PluginInstalledItem,
   PluginJob,
   PluginMarketItem,
+  PluginPublishInspect,
+  PluginPublishMetadata,
+  PluginPublishRow,
   PluginStartInstallResult,
   PluginUpdateItem,
 } from '@/types/plugins'
@@ -223,6 +226,80 @@ export async function importDshSkill(
     'POST',
     { plugin_id: pluginId, version },
     '启动 DSH 转译失败',
+  )
+}
+
+// ---------- 市场发布（作者侧） ----------
+
+export async function inspectPluginPackage(
+  file: File,
+): Promise<PluginPublishInspect> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await fetch(`${API_BASE}/plugins/publish/inspect`, {
+    method: 'POST',
+    body: form,
+  })
+  if (!res.ok) throw new Error(await readError(res, '解析插件包失败'))
+  return (await res.json()) as PluginPublishInspect
+}
+
+export async function publishPluginPackage(
+  file: File,
+  metadata: PluginPublishMetadata,
+  overwrite = false,
+): Promise<{ ok: boolean; plugin: PluginPublishRow }> {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('metadata', JSON.stringify(metadata))
+  form.append('overwrite', String(overwrite))
+  const res = await fetch(`${API_BASE}/plugins/publish`, {
+    method: 'POST',
+    body: form,
+  })
+  if (!res.ok) throw new Error(await readError(res, '发布插件失败'))
+  return (await res.json()) as { ok: boolean; plugin: PluginPublishRow }
+}
+
+export async function fetchMyPublishes(): Promise<PluginPublishRow[]> {
+  const data = await getJson<{ items: PluginPublishRow[] }>(
+    '/plugins/publish/mine',
+    '读取我的发布失败',
+  )
+  return data.items
+}
+
+export async function updatePublishedPlugin(
+  pluginId: string,
+  version: string,
+  metadata: PluginPublishMetadata,
+): Promise<{ ok: boolean; plugin: PluginPublishRow }> {
+  return sendJson(
+    `/plugins/publish/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}`,
+    'PUT',
+    metadata,
+    '更新发布元数据失败',
+  )
+}
+
+export async function yankPublishedVersion(
+  pluginId: string,
+  version: string,
+): Promise<void> {
+  await sendJson(
+    `/plugins/publish/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}`,
+    'DELETE',
+    undefined,
+    '下架插件版本失败',
+  )
+}
+
+export async function yankPublishedPlugin(pluginId: string): Promise<void> {
+  await sendJson(
+    `/plugins/publish/${encodeURIComponent(pluginId)}`,
+    'DELETE',
+    undefined,
+    '下架插件失败',
   )
 }
 

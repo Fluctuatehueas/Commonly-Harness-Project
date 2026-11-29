@@ -39,6 +39,21 @@ if ! python -c 'import yaml' 2>/dev/null; then
 fi
 
 python -c 'import yaml; print("PyYAML", yaml.__version__)'
+
+# 图像处理环境：OpenCV / numpy / Pillow 预装；YOLO(ultralytics) 体积大，
+# 由图像子 Agent 首次使用时在沙箱内按需安装。
+if ! python -c 'import cv2, numpy, PIL' 2>/dev/null; then
+    if [ -n "$offline_dir" ] && [ -d "$offline_dir" ]; then
+        python -m pip install --no-cache-dir --no-index --find-links "$offline_dir" \
+            opencv-python-headless numpy Pillow
+    else
+        python -m pip install --no-cache-dir --retries 2 --timeout 30 \
+            -i https://mirrors.aliyun.com/pypi/simple/ \
+            'opencv-python-headless>=4.10' 'numpy>=1.26' 'Pillow>=10.4'
+    fi
+fi
+python -c 'import cv2, numpy, PIL; print("OpenCV", cv2.__version__)'
+
 python --version
 go version
 javac -version

@@ -25,7 +25,7 @@ from plugin_bus import catalog_dsh
 
 logger = logging.getLogger(__name__)
 
-SOURCE_PRIORITY = {"private": 0, "local": 1, "public": 2, "dsh": 3}
+SOURCE_PRIORITY = {"private": 0, "market": 1, "local": 2, "public": 3, "dsh": 4}
 MAX_DOCUMENT_BYTES = 5 * 1024 * 1024
 
 
@@ -71,6 +71,11 @@ class CatalogService:
 
     # ---------- 对外 ----------
 
+    def invalidate(self) -> None:
+        """发布/更新/下架后清空内存缓存，下一次取目录时立即重建。"""
+        self._result = None
+        self._cache_at = 0.0
+
     async def get(self, *, force: bool = False) -> CatalogResult:
         self._ensure_disk_loaded()
         config = _config()
@@ -115,6 +120,10 @@ class CatalogService:
                 specs.append(
                     SourceSpec("local", str(config.PLUGIN_CATALOG_PATH), "local")
                 )
+            # 本机市场仓库：作者通过 /plugins/publish 发布的内容
+            specs.append(
+                SourceSpec("market", str(config.PLUGIN_MARKET_ROOT), "market")
+            )
         if config.PLUGIN_REGISTRY_URL:
             specs.append(SourceSpec("private", config.PLUGIN_REGISTRY_URL, "http"))
         if config.PLUGIN_DSH_ENABLED:
@@ -236,6 +245,10 @@ class CatalogService:
                 payload = json.loads(Path(spec.url).read_text(encoding="utf-8-sig"))
                 entries = self._extract(payload, spec.name)
                 return entries, False, "", _now_iso()
+            if spec.kind == "market":
+                from plugin_bus import market
+
+                return market.list_published_entries(), False, "", _now_iso()
             entries: list[dict[str, Any]] = []
             payload = await self._get_json(spec.url)
             entries.extend(self._extract(payload, spec.name))

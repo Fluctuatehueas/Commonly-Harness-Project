@@ -7,10 +7,11 @@ export interface ModelSettings {
   has_api_key: boolean
   thinking_enabled: boolean
   web_search_enabled: boolean
+  quick_options_enabled: boolean
 }
 
 export type ModelSettingsPatch = Partial<
-  Pick<ModelSettings, 'thinking_enabled' | 'web_search_enabled'>
+  Pick<ModelSettings, 'thinking_enabled' | 'web_search_enabled' | 'quick_options_enabled'>
 >
 
 /** 全局 LLM 配置：写在 .env，所有未独立配置的 Agent 共用。 */
@@ -104,6 +105,14 @@ export interface StoragePaths {
   mcp_root: string
   mcp_config: string
   skills_root: string
+  plugins_root?: string
+  plugin_market_root?: string
+}
+
+export interface PluginRootInfo {
+  plugins_root: string
+  users_root: string
+  market_root: string
 }
 
 export interface SandboxSettingsResponse {
@@ -241,6 +250,47 @@ export async function updateModelSettings(
   if (!res.ok) throw new Error(data.detail || `保存设置失败: HTTP ${res.status}`)
   if (!data.current) throw new Error('后端未返回最新设置')
   return data.current
+}
+
+export async function fetchPluginRoot(): Promise<PluginRootInfo> {
+  const res = await fetch(`${API_BASE}/settings/storage/plugin-root`, {
+    cache: 'no-store',
+    signal: AbortSignal.timeout(8000),
+  })
+  if (!res.ok) throw new Error(`读取插件库位置失败: HTTP ${res.status}`)
+  return (await res.json()) as PluginRootInfo
+}
+
+export async function updatePluginRoot(
+  path: string,
+): Promise<PluginRootInfo & { ok: boolean; changed: boolean }> {
+  const res = await fetch(`${API_BASE}/settings/storage/plugin-root`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  })
+  const data = (await res.json().catch(() => ({}))) as {
+    detail?: string
+    ok?: boolean
+    changed?: boolean
+    plugins_root?: string
+    users_root?: string
+    market_root?: string
+  }
+  if (!res.ok) {
+    throw new Error(
+      typeof data.detail === 'string'
+        ? data.detail
+        : `切换插件库位置失败: HTTP ${res.status}`,
+    )
+  }
+  return {
+    ok: Boolean(data.ok),
+    changed: Boolean(data.changed),
+    plugins_root: String(data.plugins_root || ''),
+    users_root: String(data.users_root || ''),
+    market_root: String(data.market_root || ''),
+  }
 }
 
 export async function fetchSandboxSettings(): Promise<SandboxSettingsResponse> {
