@@ -336,11 +336,29 @@ def serialize_messages(
                 if isinstance(additional_kwargs, dict)
                 else None
             )
+            # 气泡展示文本可能与模型输入不同（命令芯片翻译），优先回显原文。
+            display = (
+                additional_kwargs.get("display_content")
+                if isinstance(additional_kwargs, dict)
+                else None
+            )
+            if isinstance(display, str) and display.strip():
+                content = display
+            chips = (
+                additional_kwargs.get("display_chips")
+                if isinstance(additional_kwargs, dict)
+                else None
+            )
             serialized.append(
                 Message(
                     id=f"message-{index}",
                     role="user",
                     content=content,
+                    display_chips=(
+                        [str(item) for item in chips if str(item).strip()][:16]
+                        if isinstance(chips, list)
+                        else None
+                    ),
                     created_at=_message_created_at(message),
                     attachments=_user_attachments(message),
                     agent_id=str(stored_agent) if stored_agent else None,

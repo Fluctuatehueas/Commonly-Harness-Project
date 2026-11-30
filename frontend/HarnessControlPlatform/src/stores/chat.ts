@@ -70,6 +70,8 @@ export interface ChatMsg {
   content?: string
   /** 实际发给后端的用户原文：仅附件时与气泡展示文本不同，撤回校验要用它。 */
   sentText?: string
+  /** 用户气泡里需要渲染成芯片的命令原文；历史回放由后端返回。 */
+  commandChips?: string[]
   /** 本轮应答的 Agent id：用于每轮展示头像与名称，历史回放时由后端回填。 */
   agentId?: string
   attachments?: ContextFile[]
@@ -1008,11 +1010,35 @@ export const useChatStore = defineStore('chat', () => {
         const tool = findTool(state, String(evt.tool_call_id))
         if (tool) {
           tool.args = (tool.args || '') + String(evt.args || '')
-          if (evt.tool_kind) {
-            tool.toolKind = String(evt.tool_kind) as ToolCategory
-            tool.category = categoryOf(tool.toolName || '', String(evt.tool_kind))
+          const nextKind = evt.tool_kind ? String(evt.tool_kind) : ''
+          // 强类型（技能/MCP/插件/委派）一旦识别就保留，后续中性参数分片
+          // 不能把它降级回普通工具。
+          const strong = ['skill', 'mcp', 'plugin', 'delegation'].includes(nextKind)
+          if (nextKind && (strong || !tool.toolKind || tool.toolKind === 'tool')) {
+            tool.toolKind = nextKind as ToolCategory
+            tool.category = categoryOf(tool.toolName || '', nextKind)
           }
-          if (evt.tool_resource) tool.toolResource = String(evt.tool_resource)
+          if (evt.tool_resource && strong) {
+            tool.toolResource = String(evt.tool_resource)
+          }
+          // 客户端兜底：后端版本较旧或参数分片顺序异常时，按参数内容升级。
+          if (tool.category === 'tool') {
+            const args = tool.args || ''
+            if (/\/skills(?:-builtin)?\//.test(args)) {
+              const match = args.match(
+                /\/(?:skills|skills-builtin)\/(?:main\/|subagents\/[^/]+\/)?([^/\\"]+)/,
+              )
+              tool.category = 'skill'
+              tool.toolKind = 'skill'
+              if (match?.[1]) tool.toolResource = match[1]
+            } else if (tool.toolName?.startsWith('plugin__')) {
+              tool.category = 'plugin'
+              tool.toolKind = 'plugin'
+            } else if (tool.toolName?.includes('__')) {
+              tool.category = 'mcp'
+              tool.toolKind = 'mcp'
+            }
+          }
           // 委派节点在 tool_start 时还不知道目标，参数拼全后补上。
           if (tool.category === 'delegation' && !tool.subagentName) {
             const target = delegationTarget(tool.args)
@@ -1638,6 +1664,7 @@ export const useChatStore = defineStore('chat', () => {
       plugin_ids?: string[]
       flow_id?: string
     },
+    options?: { displayText?: string; chips?: string[] },
   ) {
     if (sending.value) return
     if (!threadId.value) {
@@ -1653,12 +1680,15 @@ export const useChatStore = defineStore('chat', () => {
     const state = ensureThread(key)
     const trimmed = text.trim()
     if (!trimmed && attachments.length === 0) return
+    // 气泡展示原文（含命令芯片），真正发给模型的是翻译后的文本。
+    const display = (options?.displayText ?? text).trim()
     const message = trimmed || '请阅读我上传的附件，并简要说明内容。'
     const userMsg: ChatMsg = {
       id: uid('u'),
       kind: 'user',
-      content: trimmed,
+      content: display || trimmed,
       sentText: message,
+      commandChips: options?.chips?.length ? [...options.chips] : undefined,
       attachments,
       agentId: selectedAgentId.value,
       at: Date.now(),
@@ -1686,6 +1716,8 @@ export const useChatStore = defineStore('chat', () => {
       '/chat/stream',
       {
         message,
+        display_message: display,
+        display_chips: options?.chips || [],
         thread_id: key,
         user_id: USER_ID,
         username: currentUser().name,

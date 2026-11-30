@@ -107,6 +107,14 @@ class CommandBinding(BaseModel):
 class ChatRequest(BaseModel):
     """接收单轮对话请求，并兼容 name 字段。"""
     message: str = Field(..., min_length=1, description="用户消息")
+    # 气泡展示用的原文（可能含命令芯片）；不给模型，只进历史回放。
+    display_message: str = Field(
+        "", max_length=200_000, description="用户气泡展示文本；为空时等同 message"
+    )
+    # 气泡中需要渲染成芯片的命令原文；只影响展示，不参与模型输入。
+    display_chips: List[str] = Field(
+        default_factory=list, description="用户气泡里的命令芯片原文"
+    )
     thread_id: Optional[str] = Field(None, description="会话 ID，为空则创建新会话")
     user_id: str = Field("anonymous", min_length=1, description="用户唯一标识")
     username: Optional[str] = Field(None, min_length=1, description="用户名")
@@ -301,6 +309,10 @@ class Message(BaseModel):
     )
     # 用户消息：该轮实际应答的 Agent id，供前端按轮展示头像与名称。
     agent_id: Optional[str] = Field(None, description="本轮使用的 Agent id")
+    # 用户消息：气泡中渲染成芯片的命令原文，刷新后仍保持芯片样式。
+    display_chips: Optional[List[str]] = Field(
+        None, description="用户气泡里的命令芯片原文"
+    )
 
 
 class Session(BaseModel):

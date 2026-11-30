@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from plugin_bus.manifest import parse_semver
-from plugin_bus.storage import read_current
+from plugin_bus.storage import DISABLED_DIR_NAME, read_current
 
 logger = logging.getLogger(__name__)
 
@@ -54,15 +54,31 @@ def _user_dirs() -> list[Path]:
     return [item for item in root.iterdir() if item.is_dir()]
 
 
+def _version_roots(user_dir: Path) -> list[tuple[Path, Path]]:
+    """返回 (插件目录, 版本目录)：启用区在 versions/，停用区在插件目录本身。"""
+    roots: list[tuple[Path, Path]] = []
+    for child in user_dir.iterdir():
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if child.name == DISABLED_DIR_NAME:
+            roots.extend(
+                (plugin_dir, plugin_dir)
+                for plugin_dir in child.iterdir()
+                if plugin_dir.is_dir()
+            )
+            continue
+        roots.append((child, child / "versions"))
+    return roots
+
+
 def cleanup_old_versions(keep: int | None = None) -> int:
     """每个插件保留最近 N 个版本，当前指针版本永不删除。"""
     keep_count = max(1, int(keep or _config().PLUGIN_VERSION_KEEP))
     removed = 0
     for user_dir in _user_dirs():
         user_id = user_dir.name
-        for plugin_dir in user_dir.iterdir():
-            versions_root = plugin_dir / "versions"
-            if not plugin_dir.is_dir() or not versions_root.is_dir():
+        for plugin_dir, versions_root in _version_roots(user_dir):
+            if not versions_root.is_dir():
                 continue
             versions = [
                 item

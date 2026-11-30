@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 MCP_SEPARATOR = "__"
@@ -35,12 +36,33 @@ def _args_text(args: Any) -> str:
 
 
 def extract_skill_path(args: Any) -> str:
-    """从 read_file 等工具参数中提取 ``/skills/...`` 路径。"""
-    text = _args_text(args)
-    for token in text.replace("\\", "/").split():
-        if "/skills/" in token:
-            return token
-    return ""
+    """从 read_file 等工具参数中提取技能文件路径。
+
+    兼容 ``/skills/main/...``、``/skills-builtin/main/...`` 与
+    ``/skills/subagents/{agent}/...``，也兼容参数是半截 JSON 的情况。
+    """
+    text = _args_text(args).replace("\\", "/")
+    match = re.search(r"/(?:skills|skills-builtin)/[^\s\"',}]+", text)
+    return match.group(0) if match else ""
+
+
+def _skill_name_from_path(path: str) -> str:
+    """从技能文件路径里取出技能目录名。"""
+    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    if "skills-builtin" in parts:
+        index = parts.index("skills-builtin")
+    elif "skills" in parts:
+        index = parts.index("skills")
+    else:
+        return ""
+    rest = parts[index + 1 :]
+    if not rest:
+        return ""
+    if rest[0] == "main":
+        return rest[1] if len(rest) > 1 else ""
+    if rest[0] == "subagents":
+        return rest[2] if len(rest) > 2 else ""
+    return rest[0]
 
 
 def classify_tool(tool_name: str, args: Any = None) -> dict[str, str]:
@@ -60,8 +82,7 @@ def classify_tool(tool_name: str, args: Any = None) -> dict[str, str]:
     if name in {"read_file", "read_multiple_files", "ls", "glob"}:
         skill_path = extract_skill_path(args)
         if skill_path:
-            parts = [part for part in skill_path.replace("\\", "/").split("/") if part]
-            skill_name = parts[parts.index("skills") + 1] if "skills" in parts else ""
+            skill_name = _skill_name_from_path(skill_path)
             return {
                 "kind": "skill",
                 "label": "技能文件",

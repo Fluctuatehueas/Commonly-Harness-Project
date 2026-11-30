@@ -302,6 +302,9 @@ async def handle_list_taskflows(ctx: CommandContext) -> CommandResult:
     rows = []
     for item in items:
         data = item if isinstance(item, dict) else getattr(item, "__dict__", {})
+        # 命令系统只展示可用任务流：草稿、停用、未发布的一律不显示。
+        if data.get("status") != "published" or data.get("enabled") is False:
+            continue
         rows.append(
             [
                 data.get("name") or data.get("id") or "",

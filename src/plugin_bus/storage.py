@@ -24,8 +24,10 @@ from plugin_bus.manifest import Manifest, load_manifest, parse_semver
 logger = logging.getLogger(__name__)
 
 MAX_ARCHIVE_FILES = 5000
+# 用户级停用区目录名；只隔离二进制包，启停状态仍以 PG 为准。
+DISABLED_DIR_NAME = "plugins-disabled"
 
-# 随代码发布的内置插件源码根：只读、进程内运行，不复制到用户目录。
+# 随代码发布的内置插件源码根：只读、进程内运行，发布级不复制到用户目录。
 SYS_PLUGINS_ROOT = Path(__file__).resolve().parent / "sys_plugins"
 
 
@@ -49,6 +51,26 @@ def versions_dir(user_id: str, plugin_id: str) -> Path:
 
 def version_dir(user_id: str, plugin_id: str, version: str) -> Path:
     return versions_dir(user_id, plugin_id) / safe_component(version, "0.0.0")
+
+
+def disabled_plugin_dir(user_id: str, plugin_id: str) -> Path:
+    """用户级停用区：``users/{uid}/plugins-disabled/{plugin_id}``。"""
+    from agent.config import plugin_user_root
+
+    return plugin_user_root(user_id) / DISABLED_DIR_NAME / safe_component(plugin_id)
+
+
+def resolve_version_dir(user_id: str, plugin_id: str, version: str) -> Path:
+    """优先返回启用区版本目录；不存在时回退停用区。"""
+    active = version_dir(user_id, plugin_id, version)
+    if active.is_dir():
+        return active
+    disabled = disabled_plugin_dir(user_id, plugin_id) / safe_component(version, "0.0.0")
+    return disabled if disabled.is_dir() else active
+
+
+def version_exists(user_id: str, plugin_id: str, version: str) -> bool:
+    return resolve_version_dir(user_id, plugin_id, version).is_dir()
 
 
 def data_dir(user_id: str, plugin_id: str) -> Path:
@@ -109,16 +131,50 @@ def write_current(user_id: str, plugin_id: str, version: str) -> None:
 
 
 def list_versions(user_id: str, plugin_id: str) -> list[str]:
-    root = versions_dir(user_id, plugin_id)
-    if not root.is_dir():
-        return []
-    versions = [
-        child.name
-        for child in root.iterdir()
-        if child.is_dir() and parse_semver(child.name) is not None
-    ]
-    versions.sort(key=lambda item: parse_semver(item) or (0, 0, 0))
-    return versions
+    """合并启用区与停用区的版本，停用不影响版本共存与回滚。"""
+    found: set[str] = set()
+    for root in (versions_dir(user_id, plugin_id), disabled_plugin_dir(user_id, plugin_id)):
+        if not root.is_dir():
+            continue
+        found.update(
+            child.name
+            for child in root.iterdir()
+            if child.is_dir() and parse_semver(child.name) is not None
+        )
+    return sorted(found, key=lambda item: parse_semver(item) or (0, 0, 0))
+
+
+def move_plugin_versions(user_id: str, plugin_id: str, *, disabled: bool) -> int:
+    """在启用区与停用区之间搬移版本目录；返回实际搬移数量。
+
+    停用只隔离包文件，``current.json`` 与插件数据保持原位；重新启用时
+    按原版本指针恢复，无需重新安装。
+    """
+    active = versions_dir(user_id, plugin_id)
+    parked = disabled_plugin_dir(user_id, plugin_id)
+    source, target = (active, parked) if disabled else (parked, active)
+    if not source.is_dir():
+        return 0
+    target.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for child in list(source.iterdir()):
+        if not child.is_dir() or parse_semver(child.name) is None:
+            continue
+        destination = target / child.name
+        if destination.exists():
+            # 目标已存在时保留目标，删除源目录，避免两边各留一份。
+            shutil.rmtree(child, ignore_errors=True)
+            continue
+        try:
+            shutil.move(str(child), str(destination))
+            moved += 1
+        except OSError:
+            logger.warning("搬移插件版本失败: %s -> %s", child, destination, exc_info=True)
+    try:
+        source.rmdir()
+    except OSError:
+        pass
+    return moved
 
 
 def latest_version(user_id: str, plugin_id: str) -> str:
@@ -164,16 +220,36 @@ def _load_from_version_dir(
     )
 
 
-def discover_user_plugins(user_id: str) -> dict[str, InstalledPlugin]:
-    """扫描用户目录：以 ``current.json`` 指向的版本为准。"""
+def _plugin_index_roots(user_id: str) -> list[Path]:
+    """索引签名只看版本指针，避免遍历插件包内的大文件。
+
+    安装、启停、卸载都会主动失效索引，因此不需要把 versions/ 全量纳入签名。
+    """
     from agent.config import plugin_user_root
 
     root = plugin_user_root(user_id)
-    found: dict[str, InstalledPlugin] = {}
     if not root.is_dir():
-        return found
+        return [root]
+    pointers = [
+        child / "current.json"
+        for child in root.iterdir()
+        if child.is_dir()
+        and not child.name.startswith(".")
+        and child.name != DISABLED_DIR_NAME
+    ]
+    return pointers or [root]
+
+
+def _scan_user_plugin_entries(user_id: str) -> list[dict[str, Any]]:
+    """构建用户插件索引：只读 current.json 与 manifest，正文不进入索引。"""
+    from agent.config import plugin_user_root
+
+    root = plugin_user_root(user_id)
+    entries: list[dict[str, Any]] = []
+    if not root.is_dir():
+        return entries
     for child in root.iterdir():
-        if not child.is_dir() or child.name.startswith("."):
+        if not child.is_dir() or child.name.startswith(".") or child.name == DISABLED_DIR_NAME:
             continue
         plugin_id = child.name
         version = read_current(user_id, plugin_id)
@@ -182,10 +258,64 @@ def discover_user_plugins(user_id: str) -> dict[str, InstalledPlugin]:
             version = versions[-1] if versions else ""
         if not version:
             continue
-        directory = version_dir(user_id, plugin_id, version)
-        item = _load_from_version_dir(directory, source="user")
-        if item is not None:
-            found[plugin_id] = item
+        directory = resolve_version_dir(user_id, plugin_id, version)
+        try:
+            manifest = load_manifest(directory / "manifest.json", source="user")
+        except Exception:
+            logger.debug("跳过无效用户插件: %s", directory, exc_info=True)
+            continue
+        entries.append(
+            {
+                "plugin_id": plugin_id,
+                "version": version,
+                "path": str(directory),
+                "source": "user",
+                "manifest": manifest.raw,
+            }
+        )
+    return entries
+
+
+def discover_user_plugins(user_id: str) -> dict[str, InstalledPlugin]:
+    """扫描用户目录：以 ``current.json`` 指向的版本为准。
+
+    索引缓存 ``cache/index/plugins-{uid}.json`` 只保存元信息与 manifest 原文；
+    缓存损坏或路径失效时自动回退实时扫描。
+    """
+    found: dict[str, InstalledPlugin] = {}
+    try:
+        from agent import file_index
+        from plugin_bus.manifest import manifest_from_dict
+
+        entries = file_index.get(
+            "plugins",
+            user_id,
+            _plugin_index_roots(user_id),
+            lambda: _scan_user_plugin_entries(user_id),
+        )
+        for entry in entries:
+            directory = Path(str(entry.get("path") or ""))
+            raw = entry.get("manifest")
+            if not directory.is_dir() or not isinstance(raw, dict):
+                # 快照过期（手工删除/搬移）时整体回退实时扫描，避免漏掉插件。
+                raise RuntimeError("stale plugin index")
+            manifest = manifest_from_dict(raw, source=str(entry.get("source") or "user"))
+            found[manifest.plugin_id] = InstalledPlugin(
+                plugin_id=manifest.plugin_id,
+                version=manifest.version,
+                path=directory,
+                source=str(entry.get("source") or "user"),
+                manifest=manifest,
+            )
+    except Exception:
+        logger.debug("用户插件索引不可用，回退实时扫描", exc_info=True)
+        found.clear()
+        for entry in _scan_user_plugin_entries(user_id):
+            item = _load_from_version_dir(
+                Path(str(entry["path"])), source="user"
+            )
+            if item is not None:
+                found[item.plugin_id] = item
     return found
 
 
@@ -205,10 +335,80 @@ def discover_sys_plugins() -> dict[str, InstalledPlugin]:
     return found
 
 
+def _tree_signature(root: Path) -> str:
+    """内置插件源码签名：文件数、总大小与最大 mtime。"""
+    latest = 0
+    total = 0
+    count = 0
+    try:
+        for path in root.rglob("*"):
+            if not path.is_file() or path.suffix == ".pyc":
+                continue
+            try:
+                stat_result = path.stat()
+            except OSError:
+                continue
+            latest = max(latest, stat_result.st_mtime_ns)
+            total += stat_result.st_size
+            count += 1
+    except OSError:
+        pass
+    return f"{count}:{total}:{latest}"
+
+
+def ensure_builtin_plugins(root: Path) -> None:
+    """把随包内置插件同步到发布级目录：``{plugin_id}/{version}/``。
+
+    发布级目录只读；源码里改动后按签名整体刷新。拷贝失败时保留现有目录，
+    并回退到 ``sys_plugins`` 直接加载，不影响内置插件可用性。
+    """
+    source = SYS_PLUGINS_ROOT
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        if not source.is_dir():
+            return
+        signature = _tree_signature(source)
+        marker = root / ".builtin-version"
+        if marker.is_file() and marker.read_text(encoding="utf-8").strip() == signature:
+            return
+
+        temporary = root.with_name(f"{root.name}.new-{os.getpid()}")
+        if temporary.exists():
+            shutil.rmtree(temporary)
+        temporary.mkdir(parents=True)
+        for child in source.iterdir():
+            manifest_path = child / "manifest.json"
+            if not child.is_dir() or not manifest_path.is_file():
+                continue
+            try:
+                payload = json.loads(manifest_path.read_text(encoding="utf-8-sig") or "{}")
+                version = safe_component(str(payload.get("version") or "0.0.0"), "0.0.0")
+                plugin_id = safe_component(str(payload.get("plugin_id") or child.name))
+            except (OSError, json.JSONDecodeError):
+                logger.debug("跳过无效内置插件: %s", child, exc_info=True)
+                continue
+            shutil.copytree(
+                child,
+                temporary / plugin_id / version,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+        (temporary / ".builtin-version").write_text(signature, encoding="utf-8")
+        if root.exists():
+            shutil.rmtree(root)
+        temporary.replace(root)
+        logger.info("内置插件已刷新：%s", root)
+    except OSError:
+        logger.warning("同步内置插件失败，继续使用现有目录或 sys_plugins：%s", root, exc_info=True)
+        temporary = root.with_name(f"{root.name}.new-{os.getpid()}")
+        if temporary.exists():
+            shutil.rmtree(temporary, ignore_errors=True)
+
+
 def discover_builtin_plugins() -> dict[str, InstalledPlugin]:
-    """扫描内置目录：版本化部署目录 + 随包 sys_plugins，后者优先。"""
+    """扫描内置目录：发布级版本化目录优先，随包 sys_plugins 兜底。"""
     from agent.config import PLUGIN_BUILTIN_ROOT
 
+    ensure_builtin_plugins(PLUGIN_BUILTIN_ROOT)
     found: dict[str, InstalledPlugin] = {}
     if PLUGIN_BUILTIN_ROOT.is_dir():
         for plugin_path in PLUGIN_BUILTIN_ROOT.iterdir():
@@ -225,8 +425,10 @@ def discover_builtin_plugins() -> dict[str, InstalledPlugin]:
             item = _load_from_version_dir(versions[-1], source="builtin")
             if item is not None:
                 found[item.plugin_id] = item
-    found.update(discover_sys_plugins())
-    return found
+    # 发布级目录存在时以它为准；拷贝失败时才用源码目录兜底。
+    fallback = discover_sys_plugins()
+    fallback.update(found)
+    return fallback
 
 
 def discover_project_plugins(project_root: Path | None) -> dict[str, InstalledPlugin]:
@@ -258,10 +460,10 @@ def discover_installed(
 
 
 def remove_plugin_versions(user_id: str, plugin_id: str) -> None:
-    """卸载时删除版本目录，保留 data 与 logs。"""
-    root = versions_dir(user_id, plugin_id)
-    if root.is_dir():
-        shutil.rmtree(root, ignore_errors=False)
+    """卸载时删除启用区与停用区的版本目录，保留 data 与 logs。"""
+    for root in (versions_dir(user_id, plugin_id), disabled_plugin_dir(user_id, plugin_id)):
+        if root.is_dir():
+            shutil.rmtree(root, ignore_errors=False)
     current_path(user_id, plugin_id).unlink(missing_ok=True)
 
 
@@ -385,6 +587,11 @@ __all__ = [
     "plugin_dir",
     "versions_dir",
     "version_dir",
+    "disabled_plugin_dir",
+    "resolve_version_dir",
+    "version_exists",
+    "move_plugin_versions",
+    "ensure_builtin_plugins",
     "data_dir",
     "logs_dir",
     "stdio_log_path",

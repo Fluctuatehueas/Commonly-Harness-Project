@@ -1,10 +1,51 @@
 <script setup lang="ts">
 // 用户长消息折叠：默认展示前 N 行，点击展开查看全文。
 // 折叠状态只存在于组件内部，切换会话或刷新页面后自动回到折叠态。
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { parseInput } from '@/commands/parser'
 
-const props = withDefaults(defineProps<{ text: string; lines?: number }>(), {
-  lines: 8,
+const props = withDefaults(
+  defineProps<{
+    text: string
+    lines?: number
+    commandNames?: Set<string>
+    /** 真实命令芯片原文；为空数组表示这条消息没有命令，undefined 时兼容旧历史按解析结果渲染。 */
+    commandChips?: string[]
+  }>(),
+  {
+    lines: 8,
+    commandNames: undefined,
+    commandChips: undefined,
+  },
+)
+
+interface TextSegment {
+  type: 'text' | 'command'
+  text: string
+}
+
+/** 把已知命令 token 拆成芯片片段；未知命令与普通正文保持原样。 */
+const segments = computed<TextSegment[]>(() => {
+  const text = props.text || ''
+  const names = props.commandNames
+  if (!names || !names.size || !text.includes('/')) return [{ type: 'text', text }]
+  const parsed = parseInput(text, names)
+  const allowed = props.commandChips
+  const commands = allowed
+    ? parsed.commands.filter((command) => allowed.includes(command.raw))
+    : parsed.commands
+  if (!commands.length) return [{ type: 'text', text }]
+  const output: TextSegment[] = []
+  let cursor = 0
+  for (const command of commands) {
+    if (command.start > cursor) {
+      output.push({ type: 'text', text: text.slice(cursor, command.start) })
+    }
+    output.push({ type: 'command', text: command.raw })
+    cursor = command.end
+  }
+  if (cursor < text.length) output.push({ type: 'text', text: text.slice(cursor) })
+  return output
 })
 
 const expanded = ref(false)
@@ -48,7 +89,12 @@ watch(
       class="ct-body"
       :class="{ clamped: overflow && !expanded }"
       :style="overflow && !expanded ? { maxHeight: `${limitPx}px` } : undefined"
-    >{{ text }}</div>
+    >
+      <template v-for="(segment, index) in segments" :key="index">
+        <span v-if="segment.type === 'command'" class="cmd-chip">{{ segment.text }}</span>
+        <template v-else>{{ segment.text }}</template>
+      </template>
+    </div>
     <button
       v-if="overflow"
       class="ct-toggle"
@@ -70,6 +116,23 @@ watch(
 .ct-body {
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.ct-body .cmd-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  margin: 0 2px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(91, 140, 255, 0.45);
+  background: rgba(91, 140, 255, 0.14);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: nowrap;
+  vertical-align: middle;
+  user-select: text;
 }
 
 /* 折叠时底部渐隐，提示还有内容未展示 */

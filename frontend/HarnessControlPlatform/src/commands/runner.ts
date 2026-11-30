@@ -16,6 +16,7 @@ import type {
   CommandCandidate,
   CommandResultPayload,
   ParsedCommand,
+  TurnBinding,
 } from '@/types/commands'
 
 export interface ChatCommandHooks {
@@ -139,6 +140,32 @@ async function callBackend(
 
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms))
+}
+
+/**
+ * 把资源类命令翻译成一句提示词。
+ *
+ * 芯片只负责展示，模型看到的是这句自然语言；绑定字段仍由后端硬约束，
+ * 因此即使模型忽略提示词，也只会看到被绑定的资源。
+ */
+export function bindingPromptText(binding: TurnBinding): string {
+  const lines: string[] = []
+  if (binding.agentName || binding.agentId) {
+    lines.push(`请使用 ${binding.agentName || binding.agentId} 智能体来回答。`)
+  }
+  if (binding.flowName || binding.flowId) {
+    lines.push(`请执行任务流「${binding.flowName || binding.flowId}」。`)
+  }
+  if (binding.skills.length) {
+    lines.push(`请使用技能 ${binding.skills.join('、')}。`)
+  }
+  if (binding.mcp_ids.length) {
+    lines.push(`请使用 MCP 服务 ${binding.mcp_ids.join('、')}。`)
+  }
+  if (binding.plugin_ids.length) {
+    lines.push(`请使用插件 ${binding.plugin_ids.join('、')}。`)
+  }
+  return lines.join('\n')
 }
 
 export function useCommandRunner(hooks: ChatCommandHooks) {

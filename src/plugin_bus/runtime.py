@@ -516,6 +516,12 @@ class PluginRuntime:
         if installed is None:
             raise PluginNotFound(plugin_id)
         if enabled:
+            # 用户插件停用期间整个包在停用区，先恢复再握手。
+            if installed.source == "user":
+                storage.move_plugin_versions(self.user_id, plugin_id, disabled=False)
+                self._invalidate_index()
+                await self.refresh_installed()
+                installed = self._installed.get(plugin_id) or installed
             await self.manager.start(plugin_id, force=True)
             await self.store.upsert_user_state(
                 user_id=self.user_id,
@@ -527,7 +533,12 @@ class PluginRuntime:
             self._enabled[plugin_id] = True
         else:
             await self.manager.mark_disabled(plugin_id, auto=False)
+            if installed.source == "user":
+                storage.move_plugin_versions(self.user_id, plugin_id, disabled=True)
+                self._invalidate_index()
+                await self.refresh_installed()
             self._enabled[plugin_id] = False
+        self._invalidate_index()
         await self.store.audit(
             user_id=self.user_id,
             plugin_id=plugin_id,
@@ -579,6 +590,7 @@ class PluginRuntime:
         self._enabled.pop(plugin_id, None)
         self.registry.remove(self.user_id, plugin_id)
         self.registry.save(self.user_id)
+        self._invalidate_index()
         await self._notify_structure("uninstall")
 
     async def save_config(
@@ -641,6 +653,15 @@ class PluginRuntime:
                 await self.manager.recycle_idle()
             except Exception:
                 logger.debug("插件空闲回收失败", exc_info=True)
+
+    def _invalidate_index(self) -> None:
+        """启停/卸载会改变插件目录布局，主动失效文件索引。"""
+        try:
+            from agent import file_index
+
+            file_index.invalidate("plugins", self.user_id)
+        except Exception:
+            logger.debug("插件索引失效失败", exc_info=True)
 
     async def _notify_structure(self, reason: str) -> None:
         handler = _STRUCTURE_HANDLER

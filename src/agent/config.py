@@ -19,7 +19,7 @@ from urllib.parse import quote_plus # 构造数据库 URI 时对用户名/密码
 from dotenv import load_dotenv
 from langchain_core.rate_limiters import InMemoryRateLimiter
 from langchain_deepseek import ChatDeepSeek
-
+from langchain_core.language_models.chat_models import BaseChatModel
 # 这是一个全局副作用，只在 Windows 生效，Linux/macOS 走 sys.platform 判断直接跳过。
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -154,7 +154,7 @@ def get_model_rate_limiter() -> InMemoryRateLimiter | None:
 
 
 def _model_kwargs() -> dict[str, object]:
-    """统一请求参数：默认关闭并行工具调用。"""
+    """统一请求参数：默认允许模型一次返回多个工具调用并并行执行。"""
     return {"parallel_tool_calls": MODEL_PARALLEL_TOOL_CALLS}
 
 # 视觉子 Agent 专用模型：未单独配置时回退到主模型。

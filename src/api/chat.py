@@ -657,7 +657,13 @@ async def _run_chat_turn(
         if flow_turn is not None:
             # 命中任务流：用户原文一条 + 任务流规范一条（内部标记，历史不渲染）。
             agent_input = {
-                "messages": _flow_messages(flow_turn, request.message, agent_id),
+                "messages": _flow_messages(
+                    flow_turn,
+                    request.message,
+                    agent_id,
+                    str(getattr(request, "display_message", "") or ""),
+                    list(getattr(request, "display_chips", None) or []),
+                ),
                 "task_flow": flow_turn.state,
             }
             await _carry_over_flow_progress(agent, config, flow_turn.state)
@@ -680,6 +686,7 @@ async def _run_chat_turn(
                             MESSAGE_TIME_KEY: now_iso(),
                             # 本轮应答的 Agent 落 checkpoint，历史回放按轮展示头像与名称。
                             "agent_id": agent_id,
+                            **_display_kwargs(request),
                             **({"attachments": attachments_meta} if attachments_meta else {}),
                         },
                     )
@@ -812,8 +819,28 @@ async def _prepare_flow_turn(request: ChatRequest) -> FlowTurn | None:
 TASK_FLOW_INTERNAL_MARKER = "task_flow_spec"
 
 
+def _display_kwargs(request: Any) -> dict[str, Any]:
+    """气泡展示文本随用户消息落 checkpoint；与模型输入分开，不改提示词。"""
+    display = str(getattr(request, "display_message", "") or "").strip()
+    chips = [
+        str(item)
+        for item in (getattr(request, "display_chips", None) or [])
+        if str(item).strip()
+    ][:16]
+    kwargs: dict[str, Any] = {}
+    if display:
+        kwargs["display_content"] = display
+    if chips:
+        kwargs["display_chips"] = chips
+    return kwargs
+
+
 def _flow_messages(
-    flow_turn: FlowTurn, user_text: str, agent_id: str = ""
+    flow_turn: FlowTurn,
+    user_text: str,
+    agent_id: str = "",
+    display_text: str = "",
+    display_chips: Optional[list[str]] = None,
 ) -> list[Any]:
     """构造任务流一轮的输入消息。
 
@@ -822,12 +849,16 @@ def _flow_messages(
     - 任务流规范带上 ``harness_internal`` 标记，历史渲染时会被过滤掉，
       避免把整段提示词灌进用户气泡。
     """
+    display = str(display_text or "").strip()
+    chips = [str(item) for item in (display_chips or []) if str(item).strip()][:16]
     return [
         HumanMessage(
             content=user_text,
             additional_kwargs={
                 MESSAGE_TIME_KEY: now_iso(),
                 **({"agent_id": agent_id} if agent_id else {}),
+                **({"display_content": display} if display else {}),
+                **({"display_chips": chips} if chips else {}),
             },
         ),
         HumanMessage(
@@ -1438,6 +1469,10 @@ async def _stream_response_unlocked(
     # 仅用消息与分片索引关联后续不再携带 ID 的参数增量。
     tool_call_ids: dict[str, str] = {}
     tool_subagent_names: dict[str, str] = {}
+    # 工具名与参数增量分开到达：分类必须用累计参数，否则后续中性分片会把
+    # 已识别出的“技能 / MCP / 插件”降级回普通工具。
+    tool_names_by_id: dict[str, str] = {}
+    tool_args_by_id: dict[str, str] = {}
     pending_tool_ids: set[str] = set()
     # 当前正在执行的委派工具调用栈：子 Agent 的事件挂到栈顶的 task 节点下。
     active_delegations: list[str] = []
@@ -1758,6 +1793,7 @@ async def _stream_response_unlocked(
                 args = tool_chunk.get("args")
                 if tool_name and tool_call_id not in pending_tool_ids:
                     pending_tool_ids.add(tool_call_id)
+                    tool_names_by_id[tool_call_id] = str(tool_name)
                     kind_info = classify_tool(tool_name, args)
                     start_event = {
                         "type": "tool_start",
@@ -1783,7 +1819,15 @@ async def _stream_response_unlocked(
 
                 if args:
                     args_text = _serialize_tool_args(args)
-                    kind_info = classify_tool(str(tool_name or ""), args)
+                    tool_args_by_id[tool_call_id] = (
+                        tool_args_by_id.get(tool_call_id, "") + args_text
+                    )
+                    # 用累计参数分类：`read_file` 的 `/skills/...` 路径可能分散在
+                    # 多个分片里，只看当前分片会判成普通工具。
+                    kind_info = classify_tool(
+                        tool_names_by_id.get(tool_call_id, str(tool_name or "")),
+                        tool_args_by_id[tool_call_id],
+                    )
                     args_event = {
                         "type": "tool_args",
                         "tool_call_id": tool_call_id,
@@ -2138,7 +2182,13 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
     flow_turn = await _prepare_flow_turn(request)
     if flow_turn is not None:
         agent_input = {
-            "messages": _flow_messages(flow_turn, request.message, turn_agent_id),
+            "messages": _flow_messages(
+                flow_turn,
+                request.message,
+                turn_agent_id,
+                str(getattr(request, "display_message", "") or ""),
+                list(getattr(request, "display_chips", None) or []),
+            ),
             "task_flow": flow_turn.state,
         }
     else:
@@ -2160,6 +2210,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                         MESSAGE_TIME_KEY: now_iso(),
                         # 本轮应答的 Agent 落 checkpoint，历史回放按轮展示头像与名称。
                         "agent_id": turn_agent_id,
+                        **_display_kwargs(request),
                         **({"attachments": attachments_meta} if attachments_meta else {}),
                     },
                 )

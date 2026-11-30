@@ -26,6 +26,8 @@ const active = ref(0)
 const items = ref<Suggestion[]>([])
 const hintText = ref('')
 const popStyle = ref<Record<string, string>>({ left: '6px', bottom: 'calc(100% + 6px)' })
+// 当前待替换的文本范围：命令名或参数 token，避免用 lastIndexOf('/') 误伤前面的正文。
+const activeRange = ref({ start: 0, end: 0 })
 let refreshSeq = 0
 
 interface Suggestion {
@@ -86,6 +88,15 @@ function serialize(): string {
   return root.innerText.replace(/\u00a0/g, ' ')
 }
 
+/** 输入框内真实存在的命令芯片原文，用于发送时区分命令与普通文本。 */
+function chipRaws(): string[] {
+  const root = rootRef.value
+  if (!root) return []
+  return Array.from(root.querySelectorAll<HTMLElement>('.cmd-chip'))
+    .map((chip) => chip.dataset.raw || chip.textContent || '')
+    .filter(Boolean)
+}
+
 function emitChange() {
   const text = serialize()
   empty.value = !text.trim()
@@ -134,6 +145,14 @@ function positionPopup() {
   popStyle.value = { left: `${left}px`, bottom }
 }
 
+/** 光标所在行、光标之前是否已经有命令芯片：芯片之后的普通文本不再算参数。 */
+function chipBeforeCaretOnLine(text: string, offset: number): boolean {
+  const lineStart = text.lastIndexOf('\n', Math.max(0, offset - 1)) + 1
+  const range = rangeFromOffsets(lineStart, offset)
+  if (!range) return false
+  return Boolean(range.cloneContents().querySelector?.('.cmd-chip'))
+}
+
 async function refreshSuggestions() {
   if (!commands.modeEnabled || composing.value) {
     closeSuggestions()
@@ -147,6 +166,12 @@ async function refreshSuggestions() {
     closeSuggestions()
     return
   }
+  // 芯片是一次完整选择：芯片后面的文本视为普通正文，不再弹参数补全。
+  if (ctx.stage === 'argument' && chipBeforeCaretOnLine(text, offset)) {
+    closeSuggestions()
+    return
+  }
+  activeRange.value = { start: ctx.tokenStart, end: ctx.tokenEnd }
   const seq = ++refreshSeq
   const spec = commands.catalog.find((item) => item.name === ctx.command)
   hintText.value = spec
@@ -252,12 +277,18 @@ function rangeFromOffsets(start: number, end: number): Range | null {
   return range
 }
 
+function replaceRange(text: string, start: number, end: number): Range | null {
+  const root = rootRef.value
+  if (!root) return null
+  const from = Math.max(0, Math.min(start, text.length))
+  const to = Math.max(from, Math.min(end, text.length))
+  return rangeFromOffsets(from, to)
+}
+
 function insertChip(raw: string) {
   const text = serialize()
-  const offset = caretOffset()
-  const slash = text.lastIndexOf('/', Math.max(0, offset - 1))
-  const start = slash >= 0 && (slash === 0 || /\s/.test(text[slash - 1]!)) ? slash : offset
-  const range = rangeFromOffsets(start, offset)
+  const { start, end } = activeRange.value
+  const range = replaceRange(text, start, end)
   if (!range) return
   range.deleteContents()
   const chip = document.createElement('span')
@@ -266,8 +297,9 @@ function insertChip(raw: string) {
   chip.dataset.raw = raw
   chip.textContent = raw
   const space = document.createTextNode(' ')
-  range.insertNode(space)
-  range.insertNode(chip)
+  const fragment = document.createDocumentFragment()
+  fragment.append(chip, space)
+  range.insertNode(fragment)
   const selection = window.getSelection()
   const caret = document.createRange()
   caret.setStartAfter(space)
@@ -278,16 +310,14 @@ function insertChip(raw: string) {
 }
 
 function applySuggestion(item: Suggestion) {
+  const text = serialize()
+  const { start, end } = activeRange.value
   if (item.chip) {
     insertChip(item.insert)
     closeSuggestions()
     return
   }
-  const text = serialize()
-  const offset = caretOffset()
-  const slash = text.lastIndexOf('/', Math.max(0, offset - 1))
-  const start = slash >= 0 ? slash : offset
-  const range = rangeFromOffsets(start, offset)
+  const range = replaceRange(text, start, end)
   if (!range) return
   range.deleteContents()
   const node = document.createTextNode(item.insert)
@@ -406,7 +436,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('mousedown', onDocumentMouseDown)
 })
 
-defineExpose({ focus, clear, setValue })
+defineExpose({ focus, clear, setValue, chipRaws })
 </script>
 
 <template>

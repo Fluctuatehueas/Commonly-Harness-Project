@@ -86,7 +86,6 @@ export const useCommandsStore = defineStore('commands', () => {
   // 全息终端：只保留最新一条命令结果
   const terminalResult = ref<CommandResultPayload | null>(null)
   const terminalVisible = ref(false)
-  const terminalSeq = ref(0)
 
   const commandNames = computed(() => new Set(catalog.value.map((item) => item.name)))
 
@@ -128,7 +127,6 @@ export const useCommandsStore = defineStore('commands', () => {
   function showTerminal(payload: CommandResultPayload) {
     terminalResult.value = payload
     terminalVisible.value = true
-    terminalSeq.value += 1
   }
 
   function closeTerminal() {
@@ -282,12 +280,15 @@ export const useCommandsStore = defineStore('commands', () => {
         }
       } else if (kind === 'taskflows') {
         const data = await fetchTaskFlows(1, 100)
-        items = data.items.map((item) => ({
-          value: item.id,
-          label: item.name || item.id,
-          description: item.source,
-          status: item.status,
-        }))
+        // 只有已发布且未被停用的任务流可用；草稿与停用项都不进入命令补全。
+        items = data.items
+          .filter((item) => item.enabled !== false && item.status === 'published')
+          .map((item) => ({
+            value: item.id,
+            label: item.name || item.id,
+            description: item.source,
+            status: item.status,
+          }))
       }
     } catch {
       items = []
@@ -305,7 +306,6 @@ export const useCommandsStore = defineStore('commands', () => {
     commandNames,
     terminalResult,
     terminalVisible,
-    terminalSeq,
     setMode,
     loadCatalog,
     pushHistory,

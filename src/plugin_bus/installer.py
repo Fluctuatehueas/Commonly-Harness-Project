@@ -184,7 +184,7 @@ async def _install_extracted(
             plugin_id=plugin_id,
         )
     target = storage.version_dir(runtime.user_id, plugin_id, manifest.version)
-    if target.exists():
+    if storage.version_exists(runtime.user_id, plugin_id, manifest.version):
         raise PluginConflict(
             f"插件版本已存在: {plugin_id}@{manifest.version}", plugin_id=plugin_id
         )

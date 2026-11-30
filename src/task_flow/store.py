@@ -223,22 +223,6 @@ class TaskFlowStore:
             )
             return await cur.fetchone() is not None
 
-    async def published_flows(self, user_id: str) -> list[dict[str, Any]]:
-        """路由召回候选：当前用户 + 内置的已发布且未被该用户停用的流。"""
-        conn = await self._get_conn()
-        async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                SELECT id, name, search_doc, plan FROM task_flow
-                WHERE status = 'published' AND user_id IN (%s, %s)
-                  AND id NOT IN (
-                      SELECT flow_id FROM task_flow_disabled WHERE user_id = %s
-                  )
-                """,
-                (user_id, BUILTIN_USER_ID, user_id),
-            )
-            return await cur.fetchall()
-
     async def set_flow_enabled(self, flow_id: str, user_id: str, enabled: bool) -> None:
         """按用户启用/停用任务流；停用保留 published 状态与编译产物。"""
         conn = await self._get_conn()

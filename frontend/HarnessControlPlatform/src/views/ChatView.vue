@@ -1,4 +1,4 @@
-﻿﻿﻿﻿<script setup lang="ts">
+﻿﻿﻿﻿﻿﻿<script setup lang="ts">
 // 首页：对话测试（顶栏菜单 + 左侧会话栏 + SSE 流式 + 文件预览）
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -35,7 +35,7 @@ import CommandTerminal from '@/components/chat/CommandTerminal.vue'
 import BindingBar, { type BindingChip } from '@/components/chat/BindingBar.vue'
 import { parseInput } from '@/commands/parser'
 import type { ParsedInput } from '@/types/commands'
-import { useCommandRunner } from '@/commands/runner'
+import { bindingPromptText, useCommandRunner } from '@/commands/runner'
 import { useCommandsStore } from '@/stores/commands'
 import {
   TRAJECTORY_REGISTRY,
@@ -1873,8 +1873,10 @@ async function submit() {
   const source = draft.value
   if (!source.trim() && pendingFiles.value.length === 0) return
   if (!commands.catalog.length) await commands.loadCatalog()
+  // 只有真实芯片或行首命令才执行；正文里出现 /xxx 不再被误判为命令。
+  const chipRaws = new Set(composerEl.value?.chipRaws() ?? [])
   const parsed: ParsedInput = commands.modeEnabled
-    ? parseInput(source, commands.commandNames)
+    ? parseInput(source, commands.commandNames, chipRaws)
     : { commands: [], rest: source }
   if (parsed.error) {
     commands.showTerminal({
@@ -1891,7 +1893,7 @@ async function submit() {
     return
   }
   const hasCommands = parsed.commands.length > 0
-  const text = hasCommands ? parsed.rest : source
+  const commandRest = hasCommands ? parsed.rest : source
   if (hasCommands) {
     // 先清输入，再执行；/withdraw 等命令会把内容写回 draft。
     draft.value = ''
@@ -1901,7 +1903,6 @@ async function submit() {
       composerEl.value?.setValue(draft.value)
       return
     }
-    if (!text.trim() && pendingFiles.value.length === 0) return
   }
   const previousThread = chat.threadId
   // 没有会话时先建一个，确保 SSE 请求始终带着确定的 thread_id
@@ -1932,8 +1933,22 @@ async function submit() {
   // 已发送的附件不再重复引用；预览 URL 保留给消息气泡显示。
   pendingFiles.value = []
   uploadError.value = ''
+  const turnBinding = commands.bindingFor(chat.threadId || '')
   const binding = chat.threadId ? commands.requestBinding(chat.threadId) : undefined
-  chat.send(text, attachments, binding)
+  // 资源类命令统一翻译成简短提示词；芯片/原文只用于气泡展示。
+  const promptText = hasCommands ? bindingPromptText(turnBinding) : ''
+  const text = [commandRest, promptText]
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join('\n')
+  if (!text && attachments.length === 0) {
+    // 纯操作类命令（/help、/think 等）不产生对话消息。
+    return
+  }
+  chat.send(text, attachments, binding, {
+    displayText: source.trim(),
+    chips: parsed.commands.map((command) => command.raw),
+  })
   // 绑定只生效一轮：发送后立即清空。
   if (chat.threadId) commands.clearBinding(chat.threadId)
   // 把本轮选择同步到本地会话索引，切走再切回时能恢复同一个 Agent / 组。
@@ -2249,7 +2264,12 @@ const runner = useCommandRunner({
                         </span>
                       </template>
                     </div>
-                    <CollapsibleText v-if="turn.user.content" :text="turn.user.content" />
+                    <CollapsibleText
+                      v-if="turn.user.content"
+                      :text="turn.user.content"
+                      :command-names="commands.commandNames"
+                      :command-chips="turn.user.commandChips"
+                    />
                   </div>
                   <div
                     v-if="turn.user.content || canWithdraw(turn, turnIndex)"

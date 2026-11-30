@@ -1,6 +1,6 @@
 <script setup lang="ts">
-// 全息终端：只保留最新一条命令结果，打字机逐字输出，可手动关闭
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+// 全息终端：只保留最新一条命令结果，直接整段渲染，避免长输出被打字机拖慢。
+import { computed, nextTick, ref, watch } from 'vue'
 import { useCommandsStore } from '@/stores/commands'
 
 const props = withDefaults(defineProps<{ variant?: 'fixed' | 'panel' }>(), {
@@ -9,9 +9,6 @@ const props = withDefaults(defineProps<{ variant?: 'fixed' | 'panel' }>(), {
 
 const commands = useCommandsStore()
 const bodyRef = ref<HTMLElement | null>(null)
-const rendered = ref('')
-const typing = ref(false)
-let timer: number | undefined
 
 const payload = computed(() => commands.terminalResult)
 
@@ -49,51 +46,20 @@ const lines = computed<string[]>(() => {
   return output
 })
 
-function stopTyping() {
-  if (timer) window.clearTimeout(timer)
-  timer = undefined
-  typing.value = false
-}
+const rendered = computed(() => lines.value.join('\n'))
 
 function scrollBottom() {
   const element = bodyRef.value
   if (element) element.scrollTop = element.scrollHeight
 }
 
-function startTyping() {
-  stopTyping()
-  const target = lines.value.join('\n')
-  if (!target) {
-    rendered.value = ''
-    return
-  }
-  rendered.value = ''
-  typing.value = true
-  let cursor = 0
-  const step = () => {
-    cursor = Math.min(target.length, cursor + 2)
-    rendered.value = target.slice(0, cursor)
-    void nextTick(scrollBottom)
-    if (cursor < target.length) {
-      timer = window.setTimeout(step, 10)
-    } else {
-      typing.value = false
-      timer = undefined
-    }
-  }
-  step()
-}
-
 watch(
-  () => commands.terminalSeq,
+  () => commands.terminalResult,
   () => {
     if (!commands.terminalVisible) return
-    startTyping()
+    void nextTick(scrollBottom)
   },
-  { immediate: true },
 )
-
-onBeforeUnmount(stopTyping)
 </script>
 
 <template>
@@ -118,11 +84,11 @@ onBeforeUnmount(stopTyping)
         </button>
       </header>
       <div ref="bodyRef" class="ht-body mono">
-        <div class="ht-output">{{ rendered }}<span v-if="typing" class="ht-cursor">▊</span></div>
+        <div class="ht-output">{{ rendered }}</div>
       </div>
       <footer class="ht-foot mono">
         <span>{{ payload?.title || 'command result' }}</span>
-        <span class="ht-hint">{{ typing ? 'streaming…' : 'ready' }}</span>
+        <span class="ht-hint">ready</span>
       </footer>
     </section>
   </Transition>
@@ -234,15 +200,6 @@ onBeforeUnmount(stopTyping)
   white-space: pre-wrap;
   word-break: break-word;
   text-shadow: 0 0 6px rgba(55, 208, 196, 0.25);
-}
-.ht-cursor {
-  color: var(--accent-cyan);
-  animation: ht-blink 0.9s steps(1) infinite;
-}
-@keyframes ht-blink {
-  50% {
-    opacity: 0;
-  }
 }
 .ht-foot {
   display: flex;

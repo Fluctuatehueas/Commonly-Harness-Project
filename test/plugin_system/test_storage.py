@@ -89,6 +89,62 @@ class StorageTest(unittest.TestCase):
             finally:
                 agent_config.PLUGIN_USERS_ROOT = original
 
+    def _make_user_plugin(self, root: Path, version: str = "1.0.0") -> None:
+        # 传入的 root 就是 PLUGIN_USERS_ROOT，目录直接以 user_id 开头。
+        directory = root / "u1" / "demo" / "versions" / version
+        directory.mkdir(parents=True)
+        (directory / "manifest.json").write_text(
+            '{"plugin_id": "demo", "name": "演示", "version": "%s", '
+            '"protocolVersion": "1.0", "author": {"name": "tester"}, '
+            '"capabilities": ["tool"], '
+            '"runtime": {"kind": "subprocess", "command": "python"}, '
+            '"transport": {"kind": "stdio"}, "permissions": [], '
+            '"harnessVersion": {"min": "1.1.0", "max": "1.x"}}' % version,
+            encoding="utf-8",
+        )
+        (root / "u1" / "demo" / "current.json").write_text(
+            '{"version": "%s"}' % version, encoding="utf-8"
+        )
+
+    def test_disable_moves_versions_and_restores(self):
+        import agent.config as agent_config
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            original = agent_config.PLUGIN_USERS_ROOT
+            agent_config.PLUGIN_USERS_ROOT = root
+            try:
+                self._make_user_plugin(root)
+                self.assertEqual(
+                    storage.move_plugin_versions("u1", "demo", disabled=True), 1
+                )
+                self.assertFalse(storage.version_dir("u1", "demo", "1.0.0").exists())
+                self.assertTrue(
+                    (
+                        storage.disabled_plugin_dir("u1", "demo") / "1.0.0"
+                    ).is_dir()
+                )
+                self.assertEqual(storage.list_versions("u1", "demo"), ["1.0.0"])
+                found = storage.discover_user_plugins("u1")
+                self.assertEqual(found["demo"].version, "1.0.0")
+                self.assertEqual(
+                    storage.move_plugin_versions("u1", "demo", disabled=False), 1
+                )
+                self.assertTrue(storage.version_dir("u1", "demo", "1.0.0").is_dir())
+                self.assertFalse(
+                    (storage.disabled_plugin_dir("u1", "demo") / "1.0.0").exists()
+                )
+            finally:
+                agent_config.PLUGIN_USERS_ROOT = original
+
+    def test_ensure_builtin_plugins_versions_layout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "builtin"
+            storage.ensure_builtin_plugins(root)
+            self.assertTrue((root / ".builtin-version").is_file())
+            self.assertTrue((root / "text-toolkit" / "1.0.0" / "manifest.json").is_file())
+            self.assertFalse((root / "text-toolkit" / "manifest.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

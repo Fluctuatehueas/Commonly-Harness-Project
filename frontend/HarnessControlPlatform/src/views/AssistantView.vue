@@ -1,4 +1,4 @@
-﻿﻿﻿﻿<script setup lang="ts">
+﻿﻿﻿﻿﻿﻿<script setup lang="ts">
 // 悬浮助手面板：独立不透明窗口，系统级拖拽与缩放交给 Electron。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -15,7 +15,7 @@ import CommandTerminal from '@/components/chat/CommandTerminal.vue'
 import BindingBar, { type BindingChip } from '@/components/chat/BindingBar.vue'
 import { parseInput } from '@/commands/parser'
 import type { ParsedInput } from '@/types/commands'
-import { useCommandRunner } from '@/commands/runner'
+import { bindingPromptText, useCommandRunner } from '@/commands/runner'
 import { useCommandsStore } from '@/stores/commands'
 import AppIcon from '@/components/console/AppIcon.vue'
 import SessionPanel from '@/components/chat/SessionPanel.vue'
@@ -430,8 +430,9 @@ async function submit(): Promise<void> {
     return
   }
   if (!commands.catalog.length) await commands.loadCatalog()
+  const chipRaws = new Set(composerEl.value?.chipRaws() ?? [])
   const parsed: ParsedInput = commands.modeEnabled
-    ? parseInput(source, commands.commandNames)
+    ? parseInput(source, commands.commandNames, chipRaws)
     : { commands: [], rest: source }
   if (parsed.error) {
     commands.showTerminal({
@@ -448,7 +449,7 @@ async function submit(): Promise<void> {
     return
   }
   const hasCommands = parsed.commands.length > 0
-  const text = hasCommands ? parsed.rest : source
+  const commandRest = hasCommands ? parsed.rest : source
   if (hasCommands) {
     draft.value = ''
     composerEl.value?.clear()
@@ -457,7 +458,6 @@ async function submit(): Promise<void> {
       composerEl.value?.setValue(draft.value)
       return
     }
-    if (!text.trim() && pendingFiles.value.length === 0) return
   }
   if (!chat.threadId) {
     const id = await sessions.createSession(
@@ -479,8 +479,18 @@ async function submit(): Promise<void> {
   composerEl.value?.clear()
   pendingFiles.value = []
   uploadError.value = ''
+  const turnBinding = commands.bindingFor(chat.threadId || '')
   const binding = chat.threadId ? commands.requestBinding(chat.threadId) : undefined
-  chat.send(text, attachments, binding)
+  const promptText = hasCommands ? bindingPromptText(turnBinding) : ''
+  const text = [commandRest, promptText]
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join('\n')
+  if (!text && attachments.length === 0) return
+  chat.send(text, attachments, binding, {
+    displayText: source.trim(),
+    chips: parsed.commands.map((command) => command.raw),
+  })
   if (chat.threadId) commands.clearBinding(chat.threadId)
   try {
     if (chat.threadId) {
@@ -1425,7 +1435,12 @@ onBeforeUnmount(() => {
                       </span>
                     </template>
                   </div>
-                  <CollapsibleText v-if="turn.user.content" :text="turn.user.content" />
+                  <CollapsibleText
+                    v-if="turn.user.content"
+                    :text="turn.user.content"
+                    :command-names="commands.commandNames"
+                    :command-chips="turn.user.commandChips"
+                  />
                 </div>
                 <div v-if="turn.user.content || canWithdraw(turn, turnIndex)" class="msg-meta user">
                   <span

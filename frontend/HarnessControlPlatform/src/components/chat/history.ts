@@ -23,6 +23,8 @@ export interface HistoryMessage {
   agent_id?: string
   quick_options?: string[] | null
   privacy?: PrivacySummary | null
+  // 用户气泡中的命令芯片原文；旧会话没有该字段。
+  display_chips?: string[] | null
 }
 
 export interface HistorySessionUsage {
@@ -59,6 +61,7 @@ export function mapHistoryMessages(data: HistoryPayload): {
         id: `h-u-${i}`,
         kind: 'user',
         content: m.content,
+        commandChips: m.display_chips?.length ? [...m.display_chips] : undefined,
         attachments: m.attachments,
         agentId: m.agent_id,
         at,
