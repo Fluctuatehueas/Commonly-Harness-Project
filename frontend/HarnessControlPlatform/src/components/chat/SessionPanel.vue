@@ -36,7 +36,6 @@ const emit = defineEmits<{
   remove: [threadId: string]
   rename: [threadId: string, title: string]
   pin: [threadId: string, pinned: boolean]
-  'select-project': [projectId: string]
   'create-integration': [serverId: string]
   'open-archived': [threadId: string]
   'archived-removed': [threadId: string]
@@ -135,17 +134,6 @@ function toggleProject(projectId: string) {
   expanded.value = isExpanded(projectId)
     ? expanded.value.filter((id) => id !== projectId)
     : [...expanded.value, projectId]
-}
-
-/** 点击项目行：有对话就打开最近一条，没有对话只展开项目组。 */
-function openProjectGroup(projectId: string) {
-  const list = projectSessions(projectId)
-  if (list.length === 0) {
-    if (!isExpanded(projectId)) toggleProject(projectId)
-    return
-  }
-  if (!isExpanded(projectId)) expanded.value = [...expanded.value, projectId]
-  emit('select-project', projectId)
 }
 
 // ---------- 分组数据 ----------
@@ -602,20 +590,14 @@ onBeforeUnmount(() => {
               <el-button
                 v-else-if="integrationConnected(item) && item.enabled"
                 class="i-new"
-                :icon="ChatDotRound"
                 text
                 circle
                 size="small"
                 title="在该后端新建会话"
                 @click.stop="createIntegrationSession(item)"
-              />
-              <span
-                class="p-chev"
-                :class="{ open: selectedIntegration === item.server_id }"
-                @click.stop="selectIntegration(item)"
               >
-                <AppIcon name="chevronRight" :size="10" />
-              </span>
+                <AppIcon name="chatPlus" :size="14" />
+              </el-button>
             </div>
 
             <div
@@ -667,8 +649,8 @@ onBeforeUnmount(() => {
               class="project-row"
               role="button"
               tabindex="0"
-              @click="openProjectGroup(project.id)"
-              @keydown.enter="openProjectGroup(project.id)"
+              @click="toggleProject(project.id)"
+              @keydown.enter="toggleProject(project.id)"
             >
               <AppIcon name="folder" :size="12" />
               <span class="p-name">{{ project.name }}</span>
@@ -691,13 +673,14 @@ onBeforeUnmount(() => {
                   >…</el-button
                 >
               </span>
-              <span
-                class="p-chev"
-                :class="{ open: isExpanded(project.id) }"
-                @click.stop="toggleProject(project.id)"
+              <button
+                class="p-new"
+                type="button"
+                title="在该项目新建会话"
+                @click.stop="createSessionInProject(project.id)"
               >
-                <AppIcon name="chevronRight" :size="10" />
-              </span>
+                <AppIcon name="chatPlus" :size="15" />
+              </button>
             </div>
 
             <div v-if="isExpanded(project.id)" class="project-sessions">
@@ -1185,15 +1168,31 @@ onBeforeUnmount(() => {
   background: var(--bg-hover);
 }
 
-.p-chev {
+/* 项目行右侧的快捷新建会话：聊天气泡 + 加号 */
+.p-new {
   display: grid;
   place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  padding: 0;
   color: var(--text-3);
-  transition: transform 0.18s ease;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    background 0.15s ease;
 }
 
-.p-chev.open {
-  transform: rotate(90deg);
+.p-new:hover {
+  color: var(--accent-cyan);
+  background: var(--bg-hover);
+}
+
+.p-new :deep(svg) {
+  color: inherit;
 }
 
 .project-sessions {

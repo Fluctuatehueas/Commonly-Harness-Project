@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿<script setup lang="ts">
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<script setup lang="ts">
 // 首页：对话测试（顶栏菜单 + 左侧会话栏 + SSE 流式 + 文件预览）
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -19,6 +19,7 @@ import AppIcon from '@/components/console/AppIcon.vue'
 import type { IconName } from '@/components/console/icons'
 import InterruptCard from '@/components/chat/InterruptCard.vue'
 import CollapsibleText from '@/components/chat/CollapsibleText.vue'
+import ReasoningStream from '@/components/chat/ReasoningStream.vue'
 import CompactionBanner from '@/components/chat/CompactionBanner.vue'
 import SessionPanel from '@/components/chat/SessionPanel.vue'
 import FilePanel from '@/components/chat/FilePanel.vue'
@@ -29,6 +30,7 @@ import FileTypeIcon from '@/components/chat/FileTypeIcon.vue'
 import ProducedFilesCard from '@/components/chat/ProducedFilesCard.vue'
 import TrajectoryTree from '@/components/chat/TrajectoryTree.vue'
 import CurrentAgentPicker from '@/components/chat/CurrentAgentPicker.vue'
+import ThinkingEffortSlider from '@/components/chat/ThinkingEffortSlider.vue'
 import CommandComposer from '@/components/chat/CommandComposer.vue'
 import VoiceRecordingBar from '@/components/chat/VoiceRecordingBar.vue'
 import CommandTerminal from '@/components/chat/CommandTerminal.vue'
@@ -70,7 +72,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useAgentStore } from '@/stores/agents'
 import { avatarGradient, avatarInitial } from '@/components/myagent/avatar'
 import { formatContext } from '@/stores/models'
-import { fetchSandboxStatus, fetchFeedbackSettings, fetchGlobalModelSettings, type GlobalModelSettings } from '@/api/settings'
+import { fetchSandboxStatus, fetchFeedbackSettings, fetchGlobalModelSettings, type GlobalModelSettings, type ThinkingEffort } from '@/api/settings'
 import { withdrawLatestMessage, fetchSessionUsage, forceCompactSession, type SessionUsage } from '@/api/chat'
 import { SpeechSession } from '@/utils/speech'
 
@@ -753,17 +755,6 @@ async function createIntegrationSession(serverId: string) {
   composerEl.value?.focus()
 }
 
-/** 点击左侧项目条目：打开该项目下最近一条对话。 */
-async function openProjectConversations(projectId: string) {
-  const items = sessions.sessions
-    .filter((item) => item.project_id === projectId)
-    .slice()
-    .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))
-  const latest = items[0]
-  if (!latest) return
-  await selectSession(latest.thread_id)
-}
-
 /** 清理某个会话在本地的前端状态（草稿、实时缓冲、文件域）。 */
 function forgetSession(threadId: string) {
   // 删除正在编辑的会话时，连带放弃未发送内容和附件。
@@ -1035,6 +1026,38 @@ const turns = computed<TurnView[]>(() => {
 function turnDuration(turn: TurnView): number | undefined {
   if (!turn.user) return undefined
   return chat.turnDurations[turn.user.id]
+}
+
+/**
+ * 实时思考内容：只有本轮最后一条过程消息仍是 reasoning 时才展示。
+ * 一旦出现工具调用或正文，思考区自然收起，内容仍保留在轨迹树里。
+ */
+function turnReasoning(turn: TurnView): string | null {
+  if (!turn.user) return turn.live ? '' : null
+  // 直接读原始消息流：实时思考卡不受「轨迹树显示推理内容」开关影响，
+  // 该开关只控制轨迹树里的 reasoning 节点。
+  const messages = chat.messages
+  const start = messages.findIndex((item) => item.id === turn.user!.id)
+  if (start < 0) return turn.live ? '' : null
+  let last: ChatMsg | undefined
+  for (let index = start + 1; index < messages.length; index += 1) {
+    const message = messages[index]!
+    if (message.kind === 'user') break
+    if (
+      message.kind === 'reasoning' ||
+      message.kind === 'assistant' ||
+      message.kind === 'tool' ||
+      message.kind === 'subagent' ||
+      message.kind === 'interrupt'
+    ) {
+      last = message
+    }
+  }
+  // 刚发出、还没有任何过程事件时先占位，首字到达前也能看到「正在思考」。
+  if (!last) return turn.live ? '' : null
+  if (last.kind !== 'reasoning') return null
+  if (!turn.live && !last.streaming) return null
+  return last.content || ''
 }
 
 // 本轮归档卡片：任务流与任务规划按产生顺序排在轨迹底部。
@@ -1517,8 +1540,8 @@ const settingsHint = computed(() => {
   return ''
 })
 
-function toggleThinking(value: boolean) {
-  void settings.setThinking(value)
+function setThinkingEffort(value: ThinkingEffort) {
+  void settings.setThinkingEffort(value)
 }
 
 function toggleWebSearch(value: boolean) {
@@ -2135,7 +2158,6 @@ const runner = useCommandRunner({
         @remove="removeSession"
         @rename="renameSession"
         @pin="togglePin"
-        @select-project="openProjectConversations"
         @create-integration="createIntegrationSession"
         @open-archived="openArchivedSession"
         @archived-removed="forgetSession"
@@ -2319,6 +2341,14 @@ const runner = useCommandRunner({
                 </span>
                 <strong class="agent-name">{{ turnAgent(turn).name }}</strong>
                 <span v-if="turnAgent(turn).role" class="agent-role">{{ turnAgent(turn).role }}</span>
+              </div>
+
+              <!-- 实时思考流：首字到达即展示，正文或工具出现后自动收起 -->
+              <div v-if="turnReasoning(turn) !== null" class="row reasoning-row">
+                <ReasoningStream
+                  :text="turnReasoning(turn) || ''"
+                  :active="turn.live"
+                />
               </div>
 
               <!-- 轨迹永远在正式回答之上：树状展开，结束后自动折叠 -->
@@ -2691,18 +2721,6 @@ const runner = useCommandRunner({
                 <div v-if="modeMenu" class="composer-pop-mask" @click="modeMenu = false"></div>
                 <Transition name="pop">
                   <div v-if="modeMenu" class="composer-pop">
-                    <label class="composer-pop-row" :title="'开启后模型返回推理过程，前端在轨迹树里流式展示'">
-                      <span class="composer-pop-label">
-                        <AppIcon name="sparkles" :size="12" />
-                        思考模式
-                      </span>
-                      <el-switch
-                        :model-value="settings.thinking"
-                        size="small"
-                        :disabled="settingsDisabled"
-                        @update:model-value="(v: string | number | boolean) => toggleThinking(v === true)"
-                      />
-                    </label>
                     <label class="composer-pop-row" :title="'开启后 Agent 可调用 search_web / fetch_web，关闭时后端不再绑定搜索工具'">
                       <span class="composer-pop-label">
                         <AppIcon name="globe" :size="12" />
@@ -2747,6 +2765,12 @@ const runner = useCommandRunner({
               </button>
 
               <span class="composer-spacer"></span>
+              <!-- 思考强度：Codex 风格滑轨，放在输入框右侧随手可调 -->
+              <ThinkingEffortSlider
+                :model-value="settings.thinkingEffort"
+                :disabled="chat.sending || settings.online === false"
+                @update:model-value="setThinkingEffort"
+              />
               <span v-if="!speechRecording" class="composer-hint">Enter 发送</span>
               <button
                 class="composer-tool speech-tool"
@@ -3214,6 +3238,15 @@ const runner = useCommandRunner({
 
 /* 轨迹树容器：占满宽度，后面可跟「完整轨迹」入口 */
 .tree-row {
+  width: 100%;
+}
+
+/* 实时思考流：与轨迹同列，占满可用宽度 */
+.reasoning-row {
+  width: 100%;
+  padding-left: 2px;
+}
+.reasoning-row > * {
   width: 100%;
 }
 

@@ -10,6 +10,18 @@ import { formatContext, useModelStore } from '@/stores/models'
 const store = useModelStore()
 onMounted(() => store.load())
 
+const EFFORT_LABELS: Record<string, string> = {
+  none: '关闭',
+  low: '低',
+  high: '高',
+  max: '最高',
+}
+
+/** 把后端 effort 值转成界面文案；未知值按默认 high 处理。 */
+function effortLabel(value?: string): string {
+  return EFFORT_LABELS[value || ''] || '高'
+}
+
 // store 仍只维护 toast 文案与类型，展示层统一交给 Element Plus 全局消息
 watch(
   () => store.toast,
@@ -45,10 +57,27 @@ watch(
               </div>
             </div>
             <div class="catalog-groups">
+              <p v-if="store.liveError" class="live-error">
+                实时模型列表不可用：{{ store.liveError }}。当前显示静态卡片，保存流程不受影响。
+              </p>
               <section v-for="group in store.groupedCatalog" :key="group.provider" class="vendor-group">
                 <header class="vendor-head">
                   <span class="vendor-name">{{ group.provider }}</span>
                   <small>{{ group.models.length }} 个模型</small>
+                  <template v-if="group.provider === 'DeepSeek'">
+                    <span class="live-state" :class="{ err: store.liveError }">
+                      {{ store.liveLoading ? '同步中…' : store.liveError ? '静态回退' : '接口实时' }}
+                    </span>
+                    <el-button
+                      class="live-refresh"
+                      text
+                      size="small"
+                      :loading="store.liveLoading"
+                      @click="store.loadLiveModels(true)"
+                    >
+                      刷新
+                    </el-button>
+                  </template>
                 </header>
                 <!-- 模型卡片是带渐变头像与多行信息的展示型卡片，保持原生 button：
                      换成 el-button 必须覆盖 EP 的背景/边框，反而与主题桥接打架 -->
@@ -122,14 +151,10 @@ watch(
 
               <div class="think-row">
                 <div class="think-text">
-                  <strong>思考能力</strong>
-                  <span>开启后模型返回推理过程（thinking），适合复杂任务，但更慢、更耗额度</span>
+                  <strong>思考强度</strong>
+                  <span>在对话框右侧滑轨调节，四档对应 reasoning_effort 的关 / 低 / 高 / 最高</span>
                 </div>
-                <!-- el-switch 的 update 事件是 string | number | boolean 联合类型，这里显式收窄回 boolean -->
-                <el-switch
-                  :model-value="store.form.thinking_enabled"
-                  @update:model-value="(v: string | number | boolean) => (store.form.thinking_enabled = Boolean(v))"
-                />
+                <span class="effort-chip">{{ effortLabel(store.current.thinking_effort) }}</span>
               </div>
 
               <div v-if="store.selected" class="ctx-row">
@@ -251,6 +276,43 @@ watch(
   font-size: 10.5px;
   line-height: 1.5;
   color: var(--text-3);
+}
+
+.effort-chip {
+  flex: none;
+  padding: 3px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-cyan);
+  border: 1px solid rgba(55, 208, 196, 0.38);
+  border-radius: 999px;
+  background: rgba(55, 208, 196, 0.08);
+}
+
+/* DeepSeek 实时目录状态 */
+.live-state {
+  padding: 1px 7px;
+  font-size: 9.5px;
+  color: var(--accent-cyan);
+  border: 1px solid rgba(55, 208, 196, 0.35);
+  border-radius: var(--radius-sm);
+}
+
+.live-state.err {
+  color: var(--amber);
+  border-color: rgba(242, 176, 60, 0.4);
+}
+
+.live-refresh {
+  margin-left: auto;
+  font-size: 10.5px;
+}
+
+.live-error {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--amber);
 }
 
 /* 离线提示交给 el-alert，只保留与下方内容的分隔间距 */

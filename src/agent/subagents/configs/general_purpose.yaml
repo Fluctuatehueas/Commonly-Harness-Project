@@ -19,6 +19,7 @@ optional_tools:
   - search_web
   - fetch_web
   - read_word_document
+  - import_attachment
 
 system_prompt: |
   你是「通用执行者」（General Purpose），没有更合适专用角色时接手的兜底子 Agent。

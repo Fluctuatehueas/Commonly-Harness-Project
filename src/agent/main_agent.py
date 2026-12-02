@@ -73,6 +73,7 @@ from agent.subagents.async_registry import (
 from agent.subagents.configs import config_path
 from agent.subagents.loader import read_subagent_config
 from agent.tools.async_sandbox_tools import create_async_sandbox_tools
+from agent.tools.attachment_tools import create_attachment_tools
 from agent.tools.build_tools import create_build_tools
 from agent.tools.document_tools import read_word_document
 from agent.tools.hitl_tool import request_additional_info, request_user_choice
@@ -421,7 +422,9 @@ async def create_main_agent(
 
     # 视觉分析工具注入视觉子 Agent；技能管理与视觉工具都作为 local_tools 参与构图。
     vision_tools = create_vision_tools(sandbox_backend)
-    extra_local_tools = [*skill_management_tools, *vision_tools]
+    # 附件按需导入沙箱：子 Agent 处理用户上传的图片/文档时也需要这条通道。
+    attachment_tools = create_attachment_tools(sandbox_backend, user_id=user_id)
+    extra_local_tools = [*skill_management_tools, *vision_tools, *attachment_tools]
     if context.mode is AgentMode.TEAM:
         # 团队模式：成员 + 组白名单里的全局 YAML；其余全局 YAML 不注入。
         assert isinstance(context, TeamAgentContext)
@@ -517,6 +520,8 @@ async def create_main_agent(
             user_id=user_id,
         ),
         create_run_in_sandbox_tool(sandbox_backend),
+        # 用户上传的附件按需送入沙箱，供程序化处理（图像/文档/脚本）。
+        *attachment_tools,
         *skill_management_tools,
         # 项目级技能读取与项目级插件调用：运行期读取当前项目，不固化路径。
         *create_project_resource_tools(user_id=user_id),
@@ -607,6 +612,15 @@ async def create_main_agent(
         "`project.json` 与其它子目录禁止读写。\n"
         f"{host_policy}"
     )
+    # 任务流中的提问必须走 HITL，否则用户会以为流程卡住，步骤也无法续跑。
+    hitl_policy = (
+        "\n\n## 任务流中的人工介入（HITL）\n"
+        "- 收到【任务流规范】后，凡是需要用户补充信息、确认范围或做选择，"
+        "必须调用 `request_user_choice` 或 `request_additional_info` 暂停并等待回复；"
+        "禁止只在回答正文里反问，也禁止让用户另起一条消息回答。\n"
+        "- 没有调用 HITL 工具就结束本轮，视为该步骤未完成；"
+        "HITL 返回前不要执行依赖该信息的步骤，也不要自行假设后跳过。\n"
+    )
     # 时间感知改为按需工具：静态提示不会随秒级时间变化，避免破坏请求前缀缓存。
     time_policy = (
         "\n\n## 时间\n"
@@ -630,7 +644,7 @@ async def create_main_agent(
     )
     base_prompt = (
         f"{search_policy_prompt}{time_policy}{integration_policy}"
-        f"{execution_policy}{visual_policy}"
+        f"{execution_policy}{visual_policy}{hitl_policy}"
     )
     # 并行委派是默认工作方式：独立任务同一条消息里并发开多个子 Agent，
     # 同一类型也可以同时开多个实例；不同实例的状态互不共享。

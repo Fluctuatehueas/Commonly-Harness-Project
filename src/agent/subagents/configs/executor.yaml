@@ -15,6 +15,10 @@ tools:
   - calculate
   - format_json
 
+# 用户上传的附件默认不在沙箱；需要按文件处理时由该工具导入。
+optional_tools:
+  - import_attachment
+
 system_prompt: |
   你是「执行者」（Executor），负责把交代的任务完整做出来。
 

@@ -2,6 +2,11 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, ref } from 'vue'
 import { API_BASE } from '@/api/client'
+import { updateGlobalModelSettings } from '@/api/settings'
+import {
+  fetchDeepSeekModels,
+  type DeepSeekModel,
+} from '@/api/deepseek'
 
 export interface ModelSpec {
   id: string // 写入 DEEPSEEK_MODEL_NAME 的值
@@ -187,11 +192,51 @@ export function formatContext(tokens: number): string {
   return String(tokens)
 }
 
+// 实时模型卡片的头像渐变：按接口顺序轮换，保持视觉可区分。
+const LIVE_GRADIENTS = [
+  'linear-gradient(135deg, #2f8bff, #1b4fd8)',
+  'linear-gradient(135deg, #3a6cff, #2038b8)',
+  'linear-gradient(135deg, #37d0c4, #1a8f9c)',
+  'linear-gradient(135deg, #b07cff, #6b3bd0)',
+]
+
+/** 把 /deepseek/models 的条目映射成设置页卡片所需结构。 */
+export function specFromLiveModel(
+  model: DeepSeekModel,
+  index: number,
+  baseUrl: string,
+): ModelSpec {
+  const window = model.context_window || CTX_128K
+  const presets = [CTX_128K, CTX_256K, CTX_1M].filter((value) => value <= window)
+  if (!presets.includes(window)) presets.push(window)
+  const efforts = (model.effort_levels || []).join(' / ')
+  const features = [
+    `${formatContext(window)} 窗口`,
+    ...(efforts ? [`推理 ${efforts}`] : []),
+    ...(model.input_modalities?.includes('image') ? ['图片输入'] : []),
+  ]
+  return {
+    id: model.id,
+    name: model.name || model.id,
+    provider: 'DeepSeek',
+    initial: (model.name || model.id).replace(/[^A-Za-z0-9]/g, '').slice(0, 1).toUpperCase() || 'D',
+    gradient: LIVE_GRADIENTS[index % LIVE_GRADIENTS.length]!,
+    context: `${formatContext(window)} 上下文`,
+    contextOptions: presets.length ? presets : [window],
+    defaultContext: window,
+    features,
+    baseUrl,
+    temperature: 0.7,
+    note: `接口实时返回${model.max_output_tokens ? ` · 输出上限 ${formatContext(model.max_output_tokens)}` : ''}`,
+  }
+}
+
 interface ModelState {
   model_name: string
   base_url: string
   has_api_key: boolean
   thinking_enabled?: boolean
+  thinking_effort?: string
   context_limit?: number
 }
 
@@ -204,33 +249,101 @@ export const useModelStore = defineStore('models', () => {
     model_name: '',
     base_url: '',
     api_key: '',
-    thinking_enabled: false,
     context_limit: 128000,
   })
   const saving = ref(false)
   const toast = ref('')
   const toastType = ref<'ok' | 'err'>('ok')
+  // 实时模型目录：接口失败时回退静态 DeepSeek 卡片。
+  const liveModels = ref<DeepSeekModel[]>([])
+  const liveLoading = ref(false)
+  const liveError = ref('')
 
-  const selected = computed(() => MODEL_CATALOG.find((m) => m.id === selectedId.value) || null)
+  const liveBaseUrl = computed(() => current.value.base_url || 'https://api.deepseek.com')
+
+  const liveDeepSeekCatalog = computed<ModelSpec[]>(() =>
+    liveModels.value.map((model, index) =>
+      specFromLiveModel(model, index, liveBaseUrl.value),
+    ),
+  )
+
+  /**
+   * 合并目录：DeepSeek 优先用实时接口，其余厂商沿用静态目录。
+   * 若 .env 里的模型未被接口返回（例如旧别名），补一张「当前配置」卡片，
+   * 避免配置面板失去上下文窗口选项。
+   */
+  const catalog = computed<ModelSpec[]>(() => {
+    const deepseek = liveDeepSeekCatalog.value.length
+      ? liveDeepSeekCatalog.value
+      : MODEL_CATALOG.filter((model) => model.provider === 'DeepSeek')
+    const others = MODEL_CATALOG.filter((model) => model.provider !== 'DeepSeek')
+    const list = [...deepseek, ...others]
+    const name = current.value.model_name
+    if (name && !list.some((model) => model.id === name)) {
+      const window = current.value.context_limit || CTX_128K
+      list.unshift({
+        id: name,
+        name: `${name}（当前配置）`,
+        provider: 'DeepSeek',
+        initial: 'D',
+        gradient: LIVE_GRADIENTS[0]!,
+        context: `${formatContext(window)} 上下文`,
+        contextOptions: [CTX_128K, CTX_256K, CTX_1M, window]
+          .filter((value, index, all) => value <= window && all.indexOf(value) === index)
+          .slice(0, 4),
+        defaultContext: window,
+        features: ['当前 .env 配置'],
+        baseUrl: liveBaseUrl.value,
+        temperature: 0.7,
+        note: '接口未返回该模型，保留现有配置',
+      })
+    }
+    return list
+  })
+
+  const selected = computed(() => catalog.value.find((m) => m.id === selectedId.value) || null)
+
   // 按厂商分组展示：顺序固定，组内保持目录定义顺序。
   const groupedCatalog = computed(() => {
     const groups: { provider: string; models: ModelSpec[] }[] = []
-    for (const spec of MODEL_CATALOG) {
+    for (const spec of catalog.value) {
       const group = groups.find((item) => item.provider === spec.provider)
       if (group) group.models.push(spec)
       else groups.push({ provider: spec.provider, models: [spec] })
     }
     return groups
   })
+
   const dirty = computed(
     () =>
       !!selectedId.value &&
       (form.model_name !== current.value.model_name ||
         form.base_url !== current.value.base_url ||
-        form.thinking_enabled !== !!current.value.thinking_enabled ||
         form.context_limit !== (current.value.context_limit || 128000) ||
         form.api_key !== ''),
   )
+
+  /** 拉取实时模型目录；失败时保留静态卡片并记录原因。 */
+  async function loadLiveModels(force = false) {
+    if (liveLoading.value) return
+    liveLoading.value = true
+    try {
+      const data = await fetchDeepSeekModels(force)
+      liveModels.value = data.models
+      liveError.value = ''
+      // 实时目录替换静态 DeepSeek 卡片后，重新对齐当前选择。
+      if (!catalog.value.some((model) => model.id === selectedId.value)) {
+        selectedId.value =
+          catalog.value.find((model) => model.id === form.model_name)?.id ||
+          (form.model_name ? form.model_name : 'custom')
+      }
+    } catch (error) {
+      liveError.value = (error as Error).message
+      liveModels.value = []
+    } finally {
+      liveLoading.value = false
+    }
+  }
 
   async function load() {
     try {
@@ -239,20 +352,20 @@ export const useModelStore = defineStore('models', () => {
       current.value = (await res.json()) as ModelState
       form.model_name = current.value.model_name
       form.base_url = current.value.base_url
-      form.thinking_enabled = !!current.value.thinking_enabled
       form.context_limit = current.value.context_limit || 128000
-      const match = MODEL_CATALOG.find((m) => m.id === current.value.model_name)
-      selectedId.value = match ? match.id : 'custom'
       offline.value = false
     } catch {
       offline.value = true
-      form.model_name = 'deepseek-chat'
+      form.model_name = 'deepseek-flash'
       form.base_url = 'https://api.deepseek.com'
-      form.thinking_enabled = false
       form.context_limit = 128000
-      selectedId.value = 'deepseek-chat'
     } finally {
       loaded.value = true
+      // 目录接口独立加载：失败不影响页面选择与保存。
+      void loadLiveModels()
+      selectedId.value =
+        catalog.value.find((m) => m.id === form.model_name)?.id ||
+        (form.model_name ? form.model_name : 'custom')
     }
   }
 
@@ -276,22 +389,23 @@ export const useModelStore = defineStore('models', () => {
     if (saving.value) return
     saving.value = true
     try {
-      const res = await fetch(`${API_BASE}/settings/model`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model_name: form.model_name || undefined,
-          base_url: form.base_url,
-          api_key: form.api_key || undefined,
-          thinking_enabled: form.thinking_enabled,
-          context_limit: form.context_limit,
-        }),
+      const data = await updateGlobalModelSettings({
+        model_name: form.model_name || undefined,
+        base_url: form.base_url,
+        api_key: form.api_key || undefined,
+        context_limit: form.context_limit,
       })
-      const data = await res.json()
-      if (!res.ok) throw new Error((data as { detail?: string }).detail || `HTTP ${res.status}`)
-      current.value = (data as { current: ModelState }).current
+      current.value = {
+        ...current.value,
+        model_name: data.model_name,
+        base_url: data.base_url,
+        has_api_key: data.has_api_key,
+        context_limit: data.context_limit,
+      }
       form.api_key = ''
       flash('已写入 .env 并热更新，下次对话生效')
+      // key / base_url 可能已变化，重新拉取可用模型。
+      void loadLiveModels(true)
     } catch (error) {
       flash(`保存失败：${(error as Error).message}`, 'err')
     } finally {
@@ -299,5 +413,27 @@ export const useModelStore = defineStore('models', () => {
     }
   }
 
-  return { offline, loaded, current, selectedId, form, selected, groupedCatalog, dirty, saving, toast, toastType, load, select, save, flash }
+  return {
+    offline,
+    loaded,
+    current,
+    selectedId,
+    form,
+    selected,
+    catalog,
+    groupedCatalog,
+    dirty,
+    saving,
+    toast,
+    toastType,
+    liveModels,
+    liveLoading,
+    liveError,
+    liveBaseUrl,
+    load,
+    loadLiveModels,
+    select,
+    save,
+    flash,
+  }
 })

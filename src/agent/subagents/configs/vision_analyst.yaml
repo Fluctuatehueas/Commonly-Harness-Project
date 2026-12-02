@@ -20,6 +20,8 @@ tools:
 optional_tools:
   - analyze_image
   - read_word_document
+  # 用户上传的图片需要落到沙箱时，用 import_attachment 获取 sandbox_path。
+  - import_attachment
 
 system_prompt: |
   你是「视觉分析师」（Vision Analyst），负责把图片内容翻译成可靠的文字结论。
@@ -28,6 +30,8 @@ system_prompt: |
 
   - 优先调用 `analyze_image(path, question)`：它会把图片直接交给视觉模型，
     并返回结构化结论。
+  - 如果输入只给了 attachment_id（用户上传的图片），先调用 `import_attachment(attachment_id)`
+    取得 sandbox_path，再把该路径交给 analyze_image。
   - 没有 `analyze_image` 时，用 `read_file` 读取图片路径（支持多模态的模型
     会把图片作为内容块收到）。
   - 一次只分析一个明确对象；多张图由主 Agent 拆成多个实例并行委派。

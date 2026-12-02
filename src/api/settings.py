@@ -18,7 +18,7 @@ import re
 import shutil
 import socket
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -78,6 +78,8 @@ class ModelSettingsUpdate(BaseModel):
     """
 
     thinking_enabled: bool | None = None
+    # none 关闭思考；low/high/max 为 DeepSeek reasoning_effort 档位。
+    thinking_effort: Literal["none", "low", "high", "max"] | None = None
     web_search_enabled: bool | None = None
     quick_options_enabled: bool | None = None
 
@@ -184,8 +186,14 @@ async def update_model_settings(
     """写入当前用户的运行开关（思考 / 联网）并热更新该用户的 Agent 图。"""
     uid = effective_user_id(user_id)
     patch: dict[str, Any] = {}
-    if body.thinking_enabled is not None:
+    if body.thinking_effort is not None:
+        # 新契约：强度同时决定开关；同步旧字段，保证历史读取路径一致。
+        patch["thinking_effort"] = body.thinking_effort
+        patch["thinking_enabled"] = body.thinking_effort != "none"
+    elif body.thinking_enabled is not None:
+        # 兼容旧前端：开关落成 high / none，避免与已保存的 max/low 冲突。
         patch["thinking_enabled"] = bool(body.thinking_enabled)
+        patch["thinking_effort"] = "high" if body.thinking_enabled else "none"
     if body.web_search_enabled is not None:
         patch["web_search_enabled"] = bool(body.web_search_enabled)
     if body.quick_options_enabled is not None:

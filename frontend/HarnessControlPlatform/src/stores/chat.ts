@@ -5,7 +5,7 @@ import { computed, ref } from 'vue'
 import { API_BASE } from '@/api/client'
 import { submitFeedback } from '@/api/feedback'
 import { subscribeSchedulerRun } from '@/api/scheduler'
-import { USER_ID } from '@/stores/sessions'
+import { USER_ID, useSessionStore } from '@/stores/sessions'
 import { currentUser } from '@/api/identity'
 import type { ContextFile } from '@/api/context'
 import type { ExecutionStepView, StepTrace } from '@/api/taskflow'
@@ -1067,6 +1067,8 @@ export const useChatStore = defineStore('chat', () => {
         if (!runId) break
         const childId = `subagent-progress-${runId}`
         const subagent = String(evt.subagent || 'subagent')
+        // 后端按子图命名空间给出精确父节点；同名并发实例不能再靠名称猜。
+        const explicitParent = String(evt.parent_tool_call_id || '')
         let child = state.messages.find((m) => m.id === childId)
         if (!child) {
           const boundParents = new Set<string>(
@@ -1075,38 +1077,41 @@ export const useChatStore = defineStore('chat', () => {
               .map((m) => m.parentToolCallId)
               .filter((value): value is string => Boolean(value)),
           )
-          // 按启动顺序把实例绑定到同类型、仍在执行且尚未绑定进度的委派节点。
-          const parent =
-            state.messages.find(
-              (m) =>
-                m.kind === 'tool' &&
-                m.category === 'delegation' &&
-                m.subagentName === subagent &&
-                m.toolCallId &&
-                m.status === 'calling' &&
-                !boundParents.has(m.toolCallId),
-            ) ||
-            state.messages.find(
-              (m) =>
-                m.kind === 'tool' &&
-                m.category === 'delegation' &&
-                m.toolCallId &&
-                m.status === 'calling' &&
-                !boundParents.has(m.toolCallId),
-            )
+          // 兜底：按启动顺序把实例绑定到同类型、仍在执行且尚未绑定进度的委派节点。
+          const parent = explicitParent
+            ? undefined
+            : state.messages.find(
+                (m) =>
+                  m.kind === 'tool' &&
+                  m.category === 'delegation' &&
+                  m.subagentName === subagent &&
+                  m.toolCallId &&
+                  m.status === 'calling' &&
+                  !boundParents.has(m.toolCallId),
+              ) ||
+              state.messages.find(
+                (m) =>
+                  m.kind === 'tool' &&
+                  m.category === 'delegation' &&
+                  m.toolCallId &&
+                  m.status === 'calling' &&
+                  !boundParents.has(m.toolCallId),
+              )
           child = {
             id: childId,
             kind: 'tool',
             toolName: '进度',
             category: 'tool',
             source: subagent,
-            parentToolCallId: parent?.toolCallId,
+            parentToolCallId: explicitParent || parent?.toolCallId,
             args: '',
             result: '',
             status: 'done',
             at: Date.now(),
           }
           state.messages.push(child)
+        } else if (explicitParent && child.parentToolCallId !== explicitParent) {
+          child.parentToolCallId = explicitParent
         }
         const phase = String(evt.event || '')
         const detail = String(evt.message || '')
@@ -1418,6 +1423,10 @@ export const useChatStore = defineStore('chat', () => {
         }
         const realId = evt.thread_id ? String(evt.thread_id) : ''
         if (realId) migrateThread(key, realId)
+        // 首轮 AI 标题随 done 到达：直接写内存索引，会话栏立即更新。
+        const sessionTitle =
+          typeof evt.session_title === 'string' ? evt.session_title.trim() : ''
+        if (sessionTitle && realId) useSessionStore().applyTitle(realId, sessionTitle)
 
         // 流式期间使用的气泡 ID 是临时的；done 把它归一到 checkpoint 中的
         // 稳定消息 ID，反馈刷新后才能重新关联到同一条回答。

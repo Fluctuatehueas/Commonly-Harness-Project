@@ -33,7 +33,8 @@ const modelForm = reactive({
   model_name: '',
   base_url: '',
   api_key: '',
-  thinking_enabled: false,
+  // 与全局默认保持一致，避免组模型默认关闭思考。
+  thinking_enabled: true,
   context_limit: 128000,
 })
 const useModel = ref(false)

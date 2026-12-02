@@ -280,6 +280,16 @@ export const useSessionStore = defineStore('sessions', () => {
     }
   }
 
+  /** 后端首轮生成了 AI 标题时，直接更新内存索引，避免等列表刷新。 */
+  function applyTitle(threadId: string, title: string) {
+    const value = title.trim()
+    if (!value) return
+    for (const list of [sessions.value, archivedSessions.value]) {
+      const target = list.find((item) => item.thread_id === threadId)
+      if (target) target.title = value
+    }
+  }
+
   /**
    * 把本轮实际使用的 Agent / 组回写到本地会话索引。
    *
@@ -342,6 +352,7 @@ export const useSessionStore = defineStore('sessions', () => {
     isArchived,
     markRunning,
     markWaiting,
+    applyTitle,
     bindRouting,
     rememberAgent,
     lastAgent,

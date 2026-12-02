@@ -47,6 +47,41 @@ DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL")
 DEEPSEEK_MODEL_NAME = os.getenv("DEEPSEEK_MODEL_NAME", "deepseek-v4-flash")  # 默认值为 deepseek-v4-flash
 # 模型思考/推理模式开关：true/1/yes/on 视为开启，默认关闭。
 MODEL_THINKING_ENABLED = os.getenv("HARNESS_MODEL_THINKING", "").lower() in {"1", "true", "yes", "on"}
+
+# DeepSeek reasoning_effort 档位：none 关闭思考，low/high/max 逐级增强。
+THINKING_EFFORT_LEVELS = ("none", "low", "high", "max")
+# 前端历史值/OpenAI 兼容别名统一归一到 DeepSeek 的四档。
+_THINKING_EFFORT_ALIASES = {
+    "minimal": "low",
+    "medium": "high",
+    "xhigh": "high",
+    "off": "none",
+    "disabled": "none",
+    "enabled": "high",
+    "on": "high",
+    "true": "high",
+    "false": "none",
+}
+
+
+def normalize_thinking_effort(value: Any) -> str | None:
+    """把任意来源的强度值归一为 none/low/high/max；无法识别时返回 None。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    text = _THINKING_EFFORT_ALIASES.get(text, text)
+    return text if text in THINKING_EFFORT_LEVELS else None
+
+
+def _default_thinking_effort() -> str:
+    """默认强度：显式配置优先，否则由旧的思考开关推导。"""
+    configured = normalize_thinking_effort(os.getenv("HARNESS_MODEL_THINKING_EFFORT"))
+    if configured:
+        return configured
+    return "high" if MODEL_THINKING_ENABLED else "none"
+
+
+MODEL_THINKING_EFFORT = _default_thinking_effort()
 # 主模型是否支持图片输入。langchain_deepseek 自带的静态 ModelProfile 对较新模型
 # 可能标记为 image_inputs=False，deepagents 会据此把 HumanMessage 里的 image_url
 # 块替换成占位文本，导致模型只能看到文件名。这里显式声明能力覆盖静态档案。
@@ -180,6 +215,29 @@ def _api_key_fingerprint(api_key: str) -> str:
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12] if api_key else "none"
 
 
+def _resolve_thinking_effort(settings: dict[str, Any], role: str) -> str:
+    """解析本次请求的 reasoning_effort。
+
+    规则：
+    - ``thinking_enabled`` 是硬开关：False 强制 none；
+    - 开启思考时使用显式档位，缺省或与开关冲突时回落到部署默认值；
+    - 判官默认关闭思考，避免回退主模型时也走重推理；
+    - 其余沿用显式档位，未配置则不开启思考。
+    """
+    explicit = normalize_thinking_effort(
+        settings.get("reasoning_effort") or settings.get("thinking_effort")
+    )
+    thinking = settings.get("thinking_enabled")
+    if role == "judge" and not JUDGE_THINKING:
+        return "none"
+    if thinking is False:
+        return "none"
+    default_on = MODEL_THINKING_EFFORT if MODEL_THINKING_EFFORT != "none" else "high"
+    if thinking is True:
+        return explicit if explicit and explicit != "none" else default_on
+    return explicit or "none"
+
+
 def build_model(
     settings: dict[str, Any],
     *,
@@ -194,10 +252,7 @@ def build_model(
     model_name = str(settings.get("model_name") or "")
     base_url = str(settings.get("base_url") or "")
     api_key = str(settings.get("api_key") or "")
-    thinking = bool(settings.get("thinking_enabled"))
-    if role == "judge" and not JUDGE_THINKING:
-        # 判官只做局部比对：默认关闭思考，避免回退主模型时也走重推理。
-        thinking = False
+    effort = _resolve_thinking_effort(settings, role)
     _require_model_credentials(api_key)
     key = ":".join(
         [
@@ -206,7 +261,7 @@ def build_model(
             model_name,
             base_url,
             _api_key_fingerprint(api_key),
-            "think" if thinking else "fast",
+            effort,
         ]
     )
     cached = _MODEL_CACHE.get(key)
@@ -214,7 +269,9 @@ def build_model(
         return cached
     kwargs: dict[str, Any] = {
         "model": model_name,
-        "extra_body": {"thinking": {"type": "enabled" if thinking else "disabled"}},
+        # DeepSeek 用 reasoning_effort 同时表达思考开关与强度：
+        # none 关闭，low/high/max 逐级增强，避免再传 thinking 对象造成覆盖。
+        "reasoning_effort": effort,
         "api_key": api_key,
         "base_url": base_url or None,
         "max_retries": MODEL_MAX_RETRIES,
@@ -320,7 +377,7 @@ def reload_model_config() -> None:
     已缓存的 Agent 图仍持有旧模型引用，需同时调用 AgentLoader.reset_agents()。
     """
     global DEEPSEEK_API_KEY, DEEPSEEK_BASE_URL, DEEPSEEK_MODEL_NAME
-    global MODEL_THINKING_ENABLED, MODEL_IMAGE_INPUTS, WEB_SEARCH_ENABLED, MODEL_CONTEXT_LIMIT
+    global MODEL_THINKING_ENABLED, MODEL_THINKING_EFFORT, MODEL_IMAGE_INPUTS, WEB_SEARCH_ENABLED, MODEL_CONTEXT_LIMIT
     global VISION_MODEL_NAME, VISION_BASE_URL, VISION_API_KEY
     global _MODEL_RATE_LIMITER
     global CONTEXT_COMPACT_ENABLED, CONTEXT_COMPACT_TRIGGER, CONTEXT_COMPACT_HARD
@@ -337,6 +394,7 @@ def reload_model_config() -> None:
     DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL")
     DEEPSEEK_MODEL_NAME = os.getenv("DEEPSEEK_MODEL_NAME", "deepseek-v4-flash")
     MODEL_THINKING_ENABLED = os.getenv("HARNESS_MODEL_THINKING", "").lower() in {"1", "true", "yes", "on"}
+    MODEL_THINKING_EFFORT = _default_thinking_effort()
     MODEL_IMAGE_INPUTS = os.getenv("HARNESS_MODEL_IMAGE_INPUTS", "true").strip().lower() not in {
         "0",
         "false",
@@ -1195,6 +1253,9 @@ JUDGE_THINKING = _env_flag("HARNESS_JUDGE_THINKING", False)
 # PDCA 闭环：最终回答未通过自检时，带反馈重做的最大轮次（不含首次执行）。
 PDCA_ENABLED = _env_flag("HARNESS_PDCA_ENABLED", True)
 PDCA_MAX_ROUNDS = int(os.getenv("HARNESS_PDCA_MAX_ROUNDS", "2"))
+# 正文是否等自检通过后再放行。默认关闭：token 立即下发，自检重做时由前端
+# 根据 pdc_revision 清除流式草稿，避免为了防撤回而牺牲流式体验。
+PDC_BUFFER_ANSWER = _env_flag("HARNESS_PDC_BUFFER_ANSWER", False)
 # 代码编译：本机已有运行时优先；缺失时转沙箱安装，禁止在本机新建环境。
 LOCAL_BUILD_ENABLED = _env_flag("HARNESS_LOCAL_BUILD_ENABLED", True)
 EVOLUTION_ATTRIBUTION_ENABLED = _env_flag("HARNESS_EVOLUTION_ATTRIBUTION", True)

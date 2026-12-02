@@ -1,9 +1,9 @@
 <script setup lang="ts">
 // 轨迹页「上下文」视图：ECharts 占用曲线 + 软/硬水位参考线 + 压缩节点 + 交互 Adorner。
 // Adorner 的数据结构与文案保持原样，仅把 SVG 手绘换成 ECharts 渲染。
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import * as echarts from 'echarts/core'
-import { LineChart, ScatterChart } from 'echarts/charts'
+import { BarChart, LineChart, ScatterChart } from 'echarts/charts'
 import {
   GridComponent,
   MarkLineComponent,
@@ -11,11 +11,17 @@ import {
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { TrajectoryEvent, TrajectoryRun } from '@/api/trajectory'
+import {
+  fetchDeepSeekBalance,
+  type BalanceInfo,
+  type DeepSeekBalance,
+} from '@/api/deepseek'
 import AppIcon from '@/components/console/AppIcon.vue'
 import InfoHint from '@/components/common/InfoHint.vue'
 import { formatContext } from '@/stores/models'
 
 echarts.use([
+  BarChart,
   LineChart,
   ScatterChart,
   GridComponent,
@@ -52,6 +58,88 @@ const props = defineProps<{
 }>()
 
 const CHART_HEIGHT = 240
+
+// ---------- 账户余额：堆叠柱状图（充值 + 赠金） ----------
+const balance = ref<DeepSeekBalance | null>(null)
+const balanceLoading = ref(false)
+const balanceError = ref('')
+const balanceEl = ref<HTMLDivElement | null>(null)
+const balanceChart = shallowRef<echarts.ECharts | null>(null)
+
+const balanceInfos = computed<BalanceInfo[]>(() => balance.value?.balance_infos || [])
+
+const fmtMoney = (value: string | number): string => {
+  const number = Number(value)
+  return Number.isFinite(number)
+    ? number.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : String(value)
+}
+
+function balanceOption(): echarts.EChartsCoreOption {
+  const infos = balanceInfos.value
+  const totals = infos.map((item) => Number(item.total_balance) || 0)
+  const max = Math.max(...totals, 1) * 1.05
+  return {
+    animationDuration: 420,
+    animationEasing: 'cubicOut',
+    grid: { left: 4, right: 4, top: 8, bottom: 8 },
+    xAxis: { type: 'value', max, show: false },
+    yAxis: {
+      type: 'category',
+      data: infos.map((item) => item.currency),
+      show: false,
+    },
+    series: [
+      {
+        name: '充值余额',
+        type: 'bar',
+        stack: 'balance',
+        barWidth: 16,
+        data: infos.map((item) => Number(item.topped_up_balance) || 0),
+        itemStyle: { color: '#5b8cff', borderRadius: [8, 0, 0, 8] },
+      },
+      {
+        name: '赠金余额',
+        type: 'bar',
+        stack: 'balance',
+        barWidth: 16,
+        data: infos.map((item) => Number(item.granted_balance) || 0),
+        itemStyle: { color: '#37d0c4', borderRadius: [0, 8, 8, 0] },
+      },
+    ],
+  }
+}
+
+function renderBalance() {
+  const el = balanceEl.value
+  if (!el || !balanceInfos.value.length) return
+  // 错误态/空态会移除图表节点，重新出现时必须绑定到新的 DOM。
+  if (balanceChart.value && balanceChart.value.getDom() !== el) {
+    balanceChart.value.dispose()
+    balanceChart.value = null
+  }
+  if (!balanceChart.value) {
+    balanceChart.value = echarts.init(el, undefined, { renderer: 'canvas' })
+  }
+  balanceChart.value.setOption(balanceOption(), { notMerge: true })
+}
+
+async function loadBalance(force = false) {
+  if (balanceLoading.value) return
+  balanceLoading.value = true
+  balanceError.value = ''
+  try {
+    balance.value = await fetchDeepSeekBalance(force)
+    await nextTick()
+    renderBalance()
+  } catch (error) {
+    balanceError.value = (error as Error).message
+    balanceChart.value?.dispose()
+    balanceChart.value = null
+  } finally {
+    balanceLoading.value = false
+  }
+}
 
 const scopedRuns = computed(() =>
   props.selectedRunId
@@ -559,6 +647,7 @@ function renderChart() {
 
 function resizeChart() {
   chart.value?.resize()
+  balanceChart.value?.resize()
 }
 
 function pixelOfX(index: number): number | null {
@@ -660,6 +749,8 @@ onMounted(() => {
     observer = new ResizeObserver(() => resizeChart())
     observer.observe(chartEl.value)
   }
+  // 余额是账户级数据，进入上下文页即拉取；失败不影响上下文曲线。
+  void loadBalance()
 })
 
 onBeforeUnmount(() => {
@@ -667,6 +758,8 @@ onBeforeUnmount(() => {
   observer = null
   chart.value?.dispose()
   chart.value = null
+  balanceChart.value?.dispose()
+  balanceChart.value = null
 })
 
 watch(
@@ -688,6 +781,43 @@ watch(
         <small>占用曲线 · 软硬水位 · 压缩节点 · 锚点保真与成本回执</small>
       </div>
     </header>
+
+    <!-- 账户余额：充值 + 赠金堆叠柱，账户级数据，与选中轮次无关 -->
+    <section class="balance-card">
+      <header class="balance-head">
+        <div class="balance-title">
+          <AppIcon name="layers" :size="13" />
+          <strong>账户余额</strong>
+          <small>DeepSeek 官方接口 · 柱体为充值 + 赠金</small>
+        </div>
+        <div class="balance-actions">
+          <span v-if="balance && !balance.is_available" class="balance-badge">余额不可用</span>
+          <el-button
+            text
+            size="small"
+            :loading="balanceLoading"
+            @click="loadBalance(true)"
+          >
+            刷新
+          </el-button>
+        </div>
+      </header>
+      <p v-if="balanceError" class="balance-error">{{ balanceError }}</p>
+      <p v-else-if="balanceLoading && !balanceInfos.length" class="balance-empty">正在读取余额…</p>
+      <p v-else-if="!balanceInfos.length" class="balance-empty">暂无余额数据</p>
+      <template v-else>
+        <div class="balance-chart-wrap">
+          <div ref="balanceEl" class="balance-chart"></div>
+        </div>
+        <div class="balance-legend">
+          <span v-for="info in balanceInfos" :key="info.currency" class="balance-item">
+            <b>{{ info.currency }} {{ fmtMoney(info.total_balance) }}</b>
+            <em><i class="dot topped"></i>充值 {{ fmtMoney(info.topped_up_balance) }}</em>
+            <em><i class="dot granted"></i>赠金 {{ fmtMoney(info.granted_balance) }}</em>
+          </span>
+        </div>
+      </template>
+    </section>
 
     <div v-if="!points.length" class="ctx-empty">
       <el-icon :size="20"><AppIcon name="workflow" :size="20" /></el-icon>
@@ -861,6 +991,126 @@ watch(
 .ctx-head small {
   color: var(--text-3);
   font-size: 11px;
+}
+
+/* 账户余额卡片：标题 + 堆叠柱 + 图例 */
+.balance-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background:
+    linear-gradient(150deg, rgba(55, 208, 196, 0.06), rgba(255, 255, 255, 0.015));
+}
+
+.balance-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.balance-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--text-2);
+}
+
+.balance-title strong {
+  font-size: 12.5px;
+  color: var(--text-1);
+}
+
+.balance-title small {
+  font-size: 10px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.balance-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.balance-badge {
+  padding: 1px 7px;
+  font-size: 9.5px;
+  color: var(--amber);
+  border: 1px solid rgba(242, 176, 60, 0.42);
+  border-radius: 6px;
+}
+
+.balance-chart-wrap {
+  border-radius: 7px;
+  background: rgba(0, 0, 0, 0.16);
+}
+
+.balance-chart {
+  width: 100%;
+  height: 64px;
+}
+
+.balance-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+
+.balance-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.balance-item b {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-1);
+}
+
+.balance-item em {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-style: normal;
+  color: var(--text-3);
+}
+
+.balance-item .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+}
+
+.balance-item .dot.topped {
+  background: #5b8cff;
+}
+
+.balance-item .dot.granted {
+  background: #37d0c4;
+}
+
+.balance-error {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--amber);
+}
+
+.balance-empty {
+  margin: 0;
+  font-size: 10.5px;
+  color: var(--text-3);
 }
 
 /* 统计卡牌：趋势图下方，替代原先标题栏右侧的文本行 */

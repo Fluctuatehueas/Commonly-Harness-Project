@@ -25,7 +25,7 @@ from uuid import uuid4
 
 from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.messages import ToolMessage
-from langgraph.config import get_stream_writer
+from langgraph.config import get_config, get_stream_writer
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
@@ -74,6 +74,25 @@ class SubagentProgressMiddleware(AgentMiddleware):
             pass
 
     def _run_id(self) -> str:
+        """返回本次子 Agent 运行的稳定实例 ID。
+
+        ``abefore_agent`` 里写入的 ContextVar 不会传播到后续节点任务
+        （LangGraph 为每个节点新建任务），因此不能作为实例标识。这里改用
+        config 里的 ``checkpoint_ns`` 根段 ``tools:<task_id>``：它在同一次
+        子 Agent 运行的所有节点间保持不变，并发同名实例之间互不相同。
+        """
+        try:
+            config = get_config()
+            configurable = (
+                config.get("configurable", {}) if isinstance(config, dict) else {}
+            )
+            namespace = str(configurable.get("checkpoint_ns") or "")
+        except Exception:  # noqa: BLE001 - 无运行配置时退回进程内兜底
+            namespace = ""
+        root = namespace.split("|", 1)[0]
+        token = root.split(":", 1)[-1] if ":" in root else root
+        if token:
+            return token
         run_id = _RUN_ID.get()
         if not run_id:
             run_id = uuid4().hex[:12]

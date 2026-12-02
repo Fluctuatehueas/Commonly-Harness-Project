@@ -50,6 +50,13 @@ const currentProfile = computed(() => agents.byId(chat.selectedAgentId))
 const currentInitial = computed(() =>
   avatarInitial(currentName.value, currentProfile.value?.avatar || ''),
 )
+// 默认智能体只显示头像，节省输入框底部空间；自定义 Agent 仍显示名字便于辨认。
+const avatarOnly = computed(
+  () =>
+    !chat.selectedAgentId ||
+    chat.selectedAgentId === 'default' ||
+    currentName.value === '默认智能体',
+)
 
 // 换 Agent 后只清理失效的组选择；不自动选组，默认以独立 Agent 执行。
 function syncGroupForAgent(): void {
@@ -85,7 +92,7 @@ watch(
   <div class="composer-pop-wrap agent-picker">
     <button
       class="composer-pill agent-pill"
-      :class="{ open }"
+      :class="{ open, 'avatar-only': avatarOnly }"
       type="button"
       :title="`当前智能体：${currentName}`"
       :disabled="disabled"
@@ -97,7 +104,7 @@ watch(
       >
         {{ currentInitial }}
       </span>
-      <span class="agent-pill-name">{{ currentName }}</span>
+      <span v-if="!avatarOnly" class="agent-pill-name">{{ currentName }}</span>
     </button>
     <div v-if="open" class="composer-pop-mask" @click="open = false"></div>
     <Transition name="pop">
@@ -238,6 +245,13 @@ watch(
 .agent-pill {
   gap: 6px;
   padding: 0 11px 0 5px;
+}
+
+/* 默认智能体收成纯头像圆钮，窄窗口下给右侧操作留空间 */
+.agent-pill.avatar-only {
+  width: 30px;
+  padding: 0;
+  justify-content: center;
 }
 
 .agent-pill-avatar {

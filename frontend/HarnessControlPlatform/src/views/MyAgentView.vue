@@ -41,7 +41,8 @@ const form = reactive({
   model_name: '',
   base_url: '',
   api_key: '',
-  thinking_enabled: false,
+  // 未单独配置模型时跟随全局设置，避免新建 Agent 默认把思考关掉。
+  thinking_enabled: true,
   context_limit: 128000,
   useCustomModel: false,
 })
@@ -68,9 +69,12 @@ function resetForm(profile?: AgentProfile) {
   form.model_name = profile.model?.model_name || ''
   form.base_url = profile.model?.base_url || ''
   form.api_key = ''
-  form.thinking_enabled = Boolean(profile.model?.thinking_enabled)
-  form.context_limit = profile.model?.context_limit || 128000
   form.useCustomModel = Boolean(profile.model?.model_name || profile.model?.base_url)
+  // 有自定义模型时尊重档案里的显式开关；否则跟随全局思考设置。
+  form.thinking_enabled = form.useCustomModel
+    ? Boolean(profile.model?.thinking_enabled)
+    : true
+  form.context_limit = profile.model?.context_limit || 128000
 }
 
 watch(current, (profile) => resetForm(profile))
@@ -119,7 +123,7 @@ function applyModel(payload: {
   form.model_name = payload.useCustom ? payload.modelName : ''
   form.base_url = payload.useCustom ? payload.baseUrl : ''
   form.api_key = payload.apiKey
-  form.thinking_enabled = payload.useCustom ? payload.thinkingEnabled : false
+  form.thinking_enabled = payload.useCustom ? payload.thinkingEnabled : true
   form.context_limit = payload.useCustom ? payload.contextLimit : 128000
   ElMessage.success('模型配置已应用，保存 Agent 后生效')
 }

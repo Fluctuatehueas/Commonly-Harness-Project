@@ -16,13 +16,11 @@ import base64
 import ipaddress
 import json
 import os
-import re
 import shutil
 import socket
 import uuid
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -30,7 +28,14 @@ from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from agent.config import CONTEXT_ROOT
+from agent.attachments import (
+    FILE_ID_PATTERN,
+    META_FILENAME,
+    Attachment,
+    AttachmentError,
+    load_attachment,
+    user_dir,
+)
 from agent.tools.document_tools import extract_docx_text
 
 
@@ -83,8 +88,6 @@ MAX_INLINE_CHARS = int(os.getenv("HARNESS_CONTEXT_MAX_CHARS", "30000"))
 # Word 文档先注入一段预览，完整内容交给 read_word_document 工具按需读取
 DOCX_PREVIEW_CHARS = 4000
 
-_TMP = "meta.json"
-
 # 网络链接导入时，按响应 Content-Type 推断扩展名
 _CONTENT_TYPE_EXT: dict[str, str] = {
     "text/plain": ".txt",
@@ -108,32 +111,8 @@ _URL_MAX_REDIRECTS = 3
 
 
 # ============================================================
-# 数据结构
-# ============================================================
-
-
-@dataclass(frozen=True)
-class Attachment:
-    """一次聊天中引用的一条已上传文件。"""
-
-    id: str
-    name: str
-    ext: str
-    kind: Literal["image", "document", "text"]
-    size: int
-    mime: str
-    path: Path
-
-
-# ============================================================
 # 路径与校验
 # ============================================================
-
-
-def _safe_user(user_id: str) -> str:
-    """用户目录名只保留安全字符，避免路径穿越。"""
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", user_id)[:64]
-    return cleaned or "anonymous"
 
 
 def _safe_name(name: str) -> str:
@@ -143,35 +122,12 @@ def _safe_name(name: str) -> str:
     return cleaned[:120] or "file"
 
 
-def _user_dir(user_id: str) -> Path:
-    return CONTEXT_ROOT / _safe_user(user_id)
-
-
-def _read_meta(folder: Path) -> dict[str, Any] | None:
-    meta_file = folder / _TMP
-    if not meta_file.is_file():
-        return None
+def _load(user_id: str, file_id: str) -> Attachment:
+    """按 ID 读取附件；只读逻辑与 Agent 工具共用 ``agent.attachments``。"""
     try:
-        return json.loads(meta_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
-def _to_attachment(user_id: str, file_id: str) -> Attachment:
-    folder = _user_dir(user_id) / file_id
-    meta = _read_meta(folder)
-    target = folder / str(meta.get("name", "")) if meta else None
-    if meta is None or target is None or not target.is_file():
-        raise HTTPException(status_code=400, detail=f"附件不存在或已过期: {file_id}")
-    return Attachment(
-        id=file_id,
-        name=str(meta.get("name", target.name)),
-        ext=str(meta.get("ext", target.suffix)),
-        kind=str(meta.get("kind", "text")),  # type: ignore[arg-type]
-        size=int(meta.get("size", target.stat().st_size)),
-        mime=str(meta.get("mime", "application/octet-stream")),
-        path=target,
-    )
+        return load_attachment(user_id, file_id)
+    except AttachmentError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 def resolve_attachments(user_id: str, file_ids: list[str]) -> list[Attachment]:
@@ -184,9 +140,9 @@ def resolve_attachments(user_id: str, file_ids: list[str]) -> list[Attachment]:
         if file_id in seen:
             continue
         seen.add(file_id)
-        if not re.fullmatch(r"[0-9a-f]{32}", file_id):
+        if not FILE_ID_PATTERN.fullmatch(file_id):
             raise HTTPException(status_code=400, detail=f"非法附件 ID: {file_id}")
-        attachments.append(_to_attachment(user_id, file_id))
+        attachments.append(_load(user_id, file_id))
     return attachments
 
 
@@ -258,10 +214,14 @@ def _build_content(user_id: str, message: str, file_ids: list[str]) -> str | lis
     notes: list[str] = []
 
     for att in attachments:
+        # 附件 ID 与导入提示随消息下发：Agent 需要按文件处理时才能把附件送进沙箱。
+        import_hint = (
+            f'；如需在沙箱中用代码处理，调用 import_attachment(attachment_id="{att.id}")'
+        )
         try:
             if att.kind == "image":
                 blocks.append(_image_block(att))
-                notes.append(f"- {att.name}：已作为图片随消息提供")
+                notes.append(f"- {att.name}：已作为图片随消息提供{import_hint}")
             elif att.ext == ".docx":
                 preview = _docx_preview(att)
                 blocks.append({
@@ -269,14 +229,15 @@ def _build_content(user_id: str, message: str, file_ids: list[str]) -> str | lis
                     "text": f"\n\n[附件 {att.name} 预览]\n{preview}\n[预览结束]",
                 })
                 notes.append(
-                    f"- {att.name}：host_path={att.path}，可用 read_word_document 读取全文"
+                    f"- {att.name}：host_path={att.path}，"
+                    f"可用 read_word_document 读取全文{import_hint}"
                 )
             else:
                 blocks.append({
                     "type": "text",
                     "text": f"\n\n[附件 {att.name}]\n{_extract_text(att)}\n[附件结束]",
                 })
-                notes.append(f"- {att.name}：文本已内联")
+                notes.append(f"- {att.name}：文本已内联{import_hint}")
         except Exception as exc:
             raise HTTPException(
                 status_code=415,
@@ -323,7 +284,7 @@ def _persist_bytes(
     kind, mime = format_info
 
     file_id = uuid.uuid4().hex
-    folder = _user_dir(user_id) / file_id
+    folder = user_dir(user_id) / file_id
     folder.mkdir(parents=True, exist_ok=True)
     try:
         (folder / name).write_bytes(data)
@@ -335,7 +296,7 @@ def _persist_bytes(
             "size": len(data),
             "original_name": original_name,
         }
-        (folder / _TMP).write_text(
+        (folder / META_FILENAME).write_text(
             json.dumps(meta, ensure_ascii=False), encoding="utf-8"
         )
     except OSError as exc:
@@ -510,9 +471,9 @@ async def get_context_file_raw(
     from api.identity import effective_user_id
 
     user_id = effective_user_id(user_id)
-    if not re.fullmatch(r"[0-9a-f]{32}", file_id):
+    if not FILE_ID_PATTERN.fullmatch(file_id):
         raise HTTPException(status_code=400, detail="非法附件 ID")
-    attachment = _to_attachment(user_id, file_id)
+    attachment = _load(user_id, file_id)
     return FileResponse(
         path=attachment.path,
         media_type=attachment.mime,
@@ -526,9 +487,9 @@ async def delete_context_file(file_id: str, user_id: str = Query(..., min_length
     from api.identity import effective_user_id
 
     user_id = effective_user_id(user_id)
-    if not re.fullmatch(r"[0-9a-f]{32}", file_id):
+    if not FILE_ID_PATTERN.fullmatch(file_id):
         raise HTTPException(status_code=400, detail="非法附件 ID")
-    folder = _user_dir(user_id) / file_id
+    folder = user_dir(user_id) / file_id
     if folder.is_dir():
         shutil.rmtree(folder, ignore_errors=True)
     return {"ok": True}
@@ -553,11 +514,8 @@ async def resolve_context_files(request: ResolveAttachmentsRequest) -> dict[str,
     files: list[dict[str, Any]] = []
     missing: list[str] = []
     for file_id in dict.fromkeys(request.ids):
-        if not re.fullmatch(r"[0-9a-f]{32}", file_id):
-            missing.append(file_id)
-            continue
         try:
-            attachment = _to_attachment(request.user_id, file_id)
+            attachment = _load(request.user_id, file_id)
         except HTTPException:
             missing.append(file_id)
             continue

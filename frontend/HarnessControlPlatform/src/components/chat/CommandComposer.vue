@@ -339,6 +339,55 @@ function onInput() {
   void refreshSuggestions()
 }
 
+/** 在光标处插入纯文本；优先用 insertText 保留撤销栈。 */
+function insertPlainText(text: string) {
+  const root = rootRef.value
+  if (!root) return
+  root.focus()
+  const selection = window.getSelection()
+  if (!selection || !selection.rangeCount || !root.contains(selection.anchorNode)) {
+    // 没有有效光标时追加到末尾。
+    const caret = document.createRange()
+    caret.selectNodeContents(root)
+    caret.collapse(false)
+    selection?.removeAllRanges()
+    selection?.addRange(caret)
+  }
+  if (!document.execCommand('insertText', false, text)) {
+    const current = window.getSelection()
+    if (!current || !current.rangeCount) return
+    const range = current.getRangeAt(0)
+    range.deleteContents()
+    const node = document.createTextNode(text)
+    range.insertNode(node)
+    const caret = document.createRange()
+    caret.setStartAfter(node)
+    caret.collapse(true)
+    current.removeAllRanges()
+    current.addRange(caret)
+  }
+  emitChange()
+  void refreshSuggestions()
+}
+
+/**
+ * 只接受纯文本粘贴。
+ *
+ * contenteditable 默认会保留 HTML 的内联样式（字体、颜色、代码高亮），
+ * 粘贴 IDE / Word 内容时会把整段富文本带进输入框。这里统一改成 text/plain；
+ * 纯图片/文件粘贴继续交给外层上传逻辑处理。
+ */
+function onPaste(event: ClipboardEvent) {
+  const data = event.clipboardData
+  if (!data) return
+  const hasFile = Array.from(data.items || []).some((item) => item.kind === 'file')
+  const text = data.getData('text/plain')
+  if (!text && hasFile) return
+  event.preventDefault()
+  const normalized = text.replace(/\r\n?/g, '\n')
+  if (normalized) insertPlainText(normalized)
+}
+
 function onKeydown(event: KeyboardEvent) {
   if (composing.value) return
   if (open.value && items.value.length) {
@@ -449,6 +498,7 @@ defineExpose({ focus, clear, setValue, chipRaws })
       aria-multiline="true"
       :contenteditable="!props.disabled"
       @input="onInput"
+      @paste="onPaste"
       @keydown="onKeydown"
       @compositionstart="onCompositionStart"
       @compositionend="onCompositionEnd"

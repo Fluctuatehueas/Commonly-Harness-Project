@@ -24,7 +24,8 @@ from .errors import ErrorCategory, ErrorInfo, classify
 logger = logging.getLogger(__name__)
 
 # 与 api/chat.py 的流式订阅保持一致；变更时两处必须同步。
-STREAM_MODES = ["messages", "values", "custom"]
+# tasks：工具任务启动时带完整参数，用于把并发子 Agent 实例精确挂到各自的委派节点。
+STREAM_MODES = ["messages", "values", "custom", "tasks"]
 # 读取 checkpoint 的超时：探测失败就不重试，避免在 DB 故障时雪上加霜。
 PROBE_TIMEOUT_S = 10.0
 # 退避上限，避免长任务被无意义地拖住。

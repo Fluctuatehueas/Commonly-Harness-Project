@@ -153,9 +153,19 @@ def model_settings(user_id: str | None) -> dict[str, Any]:
     """
     config = _config_module()
     override = read_user_settings(user_id)["model"]
-    thinking = override.get("thinking_enabled")
-    if thinking is None:
-        thinking = bool(config.MODEL_THINKING_ENABLED)
+    # 新契约：thinking_effort 同时表达开关与强度；旧字段 thinking_enabled 继续兼容。
+    stored_effort = config.normalize_thinking_effort(override.get("thinking_effort"))
+    thinking_override = override.get("thinking_enabled")
+    if stored_effort is not None:
+        effort = stored_effort
+        thinking = effort != "none"
+    else:
+        thinking = (
+            bool(config.MODEL_THINKING_ENABLED)
+            if thinking_override is None
+            else bool(thinking_override)
+        )
+        effort = config.MODEL_THINKING_EFFORT if thinking else "none"
     web_search = override.get("web_search_enabled")
     if web_search is None:
         web_search = bool(config.WEB_SEARCH_ENABLED)
@@ -165,6 +175,7 @@ def model_settings(user_id: str | None) -> dict[str, Any]:
     return {
         **global_model_settings(),
         "thinking_enabled": bool(thinking),
+        "thinking_effort": effort,
         "web_search_enabled": bool(web_search),
         "quick_options_enabled": bool(quick_options),
     }
@@ -178,6 +189,7 @@ def public_model_settings(user_id: str | None) -> dict[str, Any]:
         "base_url": settings["base_url"],
         "has_api_key": bool(settings["api_key"]),
         "thinking_enabled": settings["thinking_enabled"],
+        "thinking_effort": settings["thinking_effort"],
         "web_search_enabled": settings["web_search_enabled"],
         "quick_options_enabled": settings["quick_options_enabled"],
         "context_limit": settings["context_limit"],

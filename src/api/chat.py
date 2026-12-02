@@ -37,6 +37,7 @@ from agent.config import (
     FEEDBACK_ENABLED,
     MAIN_AGENT_MODEL_RUN_LIMIT,
     PDCA_ENABLED,
+    PDC_BUFFER_ANSWER,
     RUNTIME_BACKOFF_MS,
     RUNTIME_MAX_ATTEMPTS,
     RUNTIME_NO_PROGRESS_LIMIT,
@@ -46,6 +47,8 @@ from agent.config import (
     get_summary_model,
 )
 from agent.context.budget import build_budget
+from agent.deepseek_api import generate_title as generate_session_title
+from agent.deepseek_api import resolve_endpoint as resolve_deepseek_endpoint
 from agent.middlewares.context_compaction import (
     force_compact_messages,
     record_manual_compaction,
@@ -96,6 +99,7 @@ from api.async_tasks import router as async_tasks_router
 from api.commands import router as commands_router
 from api.context import attachment_metadata, build_user_content
 from api.context import router as context_router
+from api.deepseek import router as deepseek_router
 from api.identity import UserIdentityMiddleware, effective_user_id
 from api.evolution import router as evolution_router
 from api.feedback import router as feedback_router
@@ -308,14 +312,15 @@ def _create_sse_message(data: dict[str, Any]) -> str:
 
 
 def _pdc_buffering_active() -> bool:
-    """PDCA 自检是否会拦截正文。
+    """正文是否要等 PDCA 自检通过后再放行。
 
-    自检关闭时 ``PdcGuardMiddleware`` 不会改写回答，正文没有缓冲的必要：
-    继续缓冲只会把逐 token 的增量合并成 done 前的一条大消息，表现为「没有流式」。
-    这里与 ``PdcGuardMiddleware._judging_enabled`` 使用同一组开关。
+    默认不缓冲：token 立即下发，自检未通过时 ``pdc_revision`` 会让前端清掉
+    流式草稿并重写。只有显式设置 ``HARNESS_PDC_BUFFER_ANSWER=1`` 时才回到
+    「验证通过再显示完整回答」的旧行为。
     """
     return (
-        PDCA_ENABLED
+        PDC_BUFFER_ANSWER
+        and PDCA_ENABLED
         and EVOLUTION_ENABLED
         and EVOLUTION_JUDGE_ENABLED
         and EVOLUTION_MODE != "observe"
@@ -403,6 +408,28 @@ def _get_custom_event(chunk: Any) -> dict[str, Any] | None:
     return {"type": event_type, **{key: value for key, value in data.items() if key != "type"}}
 
 
+def _get_stream_task(chunk: Any) -> dict[str, Any] | None:
+    """提取 LangGraph ``tasks`` 流事件。
+
+    工具任务启动时带完整工具参数，是唯一能稳定区分并发同名子 Agent 的入口；
+    只处理任务启动（无 ``error``/``result``）事件，结束事件不重复登记。
+    """
+    if not isinstance(chunk, dict) or chunk.get("type") != "tasks":
+        return None
+    data = chunk.get("data")
+    if not isinstance(data, dict) or "error" in data or "result" in data:
+        return None
+    return data
+
+
+def _stream_instance(chunk: Any) -> str:
+    """子图实例标识：命名空间根段 ``tools:<task_id>``。"""
+    namespace = chunk.get("ns") if isinstance(chunk, dict) else ()
+    if isinstance(namespace, (list, tuple)) and namespace:
+        return str(namespace[0])
+    return ""
+
+
 def _get_tool_chunks(token: Any) -> list[dict[str, Any]]:
     """读取模型增量消息中的工具调用分片。"""
     tool_call_chunks = getattr(token, "tool_call_chunks", None) or []
@@ -413,25 +440,47 @@ def _get_tool_chunks(token: Any) -> list[dict[str, Any]]:
 DELEGATION_TOOL_NAMES = {"task", START_ASYNC_TASK_TOOL_NAME}
 
 
+def _reasoning_value_text(value: Any) -> str:
+    """把不同厂商的 reasoning 字段统一成文本。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "".join(_reasoning_value_text(item) for item in value)
+    if isinstance(value, dict):
+        for key in ("text", "content", "reasoning_content", "reasoning"):
+            if key in value:
+                return _reasoning_value_text(value[key])
+    return ""
+
+
 def _get_reasoning_text(token: Any) -> str:
     """读取模型增量消息中的推理内容。
 
     DeepSeek / OpenAI 兼容端点通常把思考内容放在 ``additional_kwargs`` 的
-    ``reasoning_content``；部分实现会以结构化 reasoning 内容块返回。
+    ``reasoning_content``；部分实现会放在 ``response_metadata`` 或结构化的
+    reasoning 内容块里。这里统一兼容，避免思考轨迹整段丢失。
     """
     additional = getattr(token, "additional_kwargs", None) or {}
     if isinstance(additional, dict):
         for key in ("reasoning_content", "reasoning", "thinking"):
-            value = additional.get(key)
+            value = _reasoning_value_text(additional.get(key))
             if value:
-                return str(value)
+                return value
+    metadata = getattr(token, "response_metadata", None) or {}
+    if isinstance(metadata, dict):
+        for key in ("reasoning_content", "reasoning", "thinking"):
+            value = _reasoning_value_text(metadata.get(key))
+            if value:
+                return value
     content = getattr(token, "content", None)
     if isinstance(content, list):
         return "".join(
-            str(block.get("text", ""))
+            _reasoning_value_text(block)
             for block in content
             if isinstance(block, dict) and block.get("type") in {"reasoning", "thinking"}
         )
+    if isinstance(content, dict):
+        return _reasoning_value_text(content)
     return ""
 
 
@@ -522,6 +571,9 @@ async def _run_chat(
         explicit_group = (
             request.group_id if "group_id" in request.model_fields_set else None
         )
+        first_turn = await _is_first_session_turn(
+            request.user_id, thread_id, request.message
+        )
         await agent_loader.save_session(
             request.user_id,
             thread_id,
@@ -532,7 +584,40 @@ async def _run_chat(
             group_id=explicit_group,
             bind_group=not request.thread_id or explicit_group is not None,
         )
-        return await _run_chat_unlocked(request, thread_id, flow_turn=flow_turn)
+        # 非流式入口同样在首轮生成 AI 标题；与主回答并行，失败保留本地截取。
+        title_task: asyncio.Task[str] | None = None
+        endpoint = (
+            await asyncio.to_thread(resolve_deepseek_endpoint, request.user_id)
+            if first_turn
+            else None
+        )
+        if endpoint is not None and str(request.message or "").strip():
+            title_task = asyncio.create_task(
+                generate_session_title(endpoint, request.message)
+            )
+        try:
+            response = await _run_chat_unlocked(request, thread_id, flow_turn=flow_turn)
+        except BaseException:
+            if title_task is not None:
+                title_task.cancel()
+            raise
+        if title_task is not None:
+            try:
+                title = await asyncio.wait_for(title_task, timeout=5)
+            except (asyncio.TimeoutError, TimeoutError):
+                title_task.cancel()
+                title = ""
+            except Exception:
+                logger.debug("会话标题任务失败", exc_info=True)
+                title = ""
+            if title:
+                try:
+                    await agent_loader.update_session(
+                        request.user_id, thread_id, title=title
+                    )
+                except Exception:
+                    logger.warning("写入会话标题失败：%s", thread_id, exc_info=True)
+        return response
 
 
 async def _run_chat_unlocked(
@@ -1411,6 +1496,21 @@ async def _prepare_withdraw(
     )
 
 
+async def _is_first_session_turn(
+    user_id: str, thread_id: str, message: str
+) -> bool:
+    """判断本轮是否需要生成会话标题。
+
+    会话新建时标题为「新会话」，首轮保存时会被替换成用户消息截取；
+    因此标题仍是默认值或本轮消息截取时，说明还没有生成过 AI 标题。
+    """
+    session = await agent_loader.get_session(user_id, thread_id)
+    if session is None:
+        return True
+    title = str(session.get("title") or "").strip()
+    return not title or title in {"新会话", make_session_title(message)}
+
+
 async def _stream_response(
     request: ChatRequest | ResumeChatRequest | RetryChatRequest,
     *,
@@ -1479,6 +1579,9 @@ async def _stream_response_unlocked(
     # 按子 Agent 名称分组的活跃委派：并发不同类型时优先挂到同类型节点，
     # 避免栈顶被另一个类型的委派抢走导致轨迹扁平成根节点。
     active_by_name: dict[str, list[str]] = {}
+    # tasks 流：Pregel 工具任务 ID → 委派 tool_call_id。
+    # 同名子 Agent 并发时仅靠名称无法区分实例，必须用子图命名空间精确归属。
+    delegation_parent_by_task: dict[str, str] = {}
     pending_interrupts: dict[str, dict[str, Any]] = {}
     answer_parts: list[str] = []
     # 正文先缓冲不直发：PDCA 自检可能重做，草稿渲染出去只会被撤回重放。
@@ -1507,16 +1610,47 @@ async def _stream_response_unlocked(
             tool_call_ids[chunk_key] = str(source_id)
         return tool_call_ids.setdefault(chunk_key, chunk_key)
 
-    def _delegation_parent(source: str) -> str:
+    def _delegation_parent(source: str, instance: str = "") -> str:
         """为子 Agent 事件找到它所属的 task 节点。
 
-        优先按子 Agent 名称匹配：并发不同子 Agent 时栈顶可能是别人；
-        同名并发再按启动顺序取第一个，保证事件不会全部掉到根节点。
+        优先用子图命名空间（``tools:<task_id>``）查 tasks 流登记的真实父节点；
+        同名并发实例只有这一条路能区分。查不到时退回按名称 / 栈顶匹配，
+        保证事件至少不会掉到根节点。
         """
+        if instance:
+            mapped = delegation_parent_by_task.get(instance)
+            if mapped:
+                return mapped
         candidates = active_by_name.get(source) or []
         if candidates:
             return candidates[0]
         return active_delegations[-1] if active_delegations else ""
+
+    def _register_task_delegation(task: dict[str, Any]) -> None:
+        """从 tasks 流登记委派任务：任务 ID ↔ tool_call_id。
+
+        tasks 事件携带完整工具参数，顺便补齐名称登记，避免参数流式分片
+        导致 ``subagent_type`` 被拆开而识别失败。
+        """
+        if task.get("name") != "tools":
+            return
+        task_id = str(task.get("id") or "")
+        calls = task.get("input")
+        if not task_id or not isinstance(calls, list):
+            return
+        for call in calls:
+            if not isinstance(call, dict) or call.get("name") not in DELEGATION_TOOL_NAMES:
+                continue
+            tool_call_id = str(call.get("id") or "")
+            if not tool_call_id:
+                continue
+            delegation_parent_by_task[f"tools:{task_id}"] = tool_call_id
+            name = _get_subagent_name(call.get("args"))
+            if name:
+                tool_subagent_names.setdefault(tool_call_id, name)
+                ids = active_by_name.setdefault(name, [])
+                if tool_call_id not in ids:
+                    ids.append(tool_call_id)
 
     def _answer_events(
         text: str, message_id: str | None, source: str
@@ -1563,12 +1697,18 @@ async def _stream_response_unlocked(
         thread_id=thread_id,
         user_id=request.user_id,
     )
+    # 首轮标题与主回答并行生成：不阻塞首字，done 前最多等 5 秒。
+    title_task: asyncio.Task[str] | None = None
+    generated_title = ""
     try:
         if not is_resume and retry_plan is None:
             assert isinstance(request, ChatRequest)
             # 中断发生前也必须建立会话索引，否则前端无法用 thread_id 恢复它。
             explicit_group = (
                 request.group_id if "group_id" in request.model_fields_set else None
+            )
+            first_turn = await _is_first_session_turn(
+                request.user_id, thread_id, request.message
             )
             await agent_loader.save_session(
                 request.user_id,
@@ -1580,6 +1720,16 @@ async def _stream_response_unlocked(
                 group_id=explicit_group,
                 bind_group=not request.thread_id or explicit_group is not None,
             )
+            # 只用首轮请求触发；后续轮次沿用已生成的标题，避免额外调用。
+            endpoint = (
+                await asyncio.to_thread(resolve_deepseek_endpoint, request.user_id)
+                if first_turn
+                else None
+            )
+            if endpoint is not None and str(request.message or "").strip():
+                title_task = asyncio.create_task(
+                    generate_session_title(endpoint, request.message)
+                )
         # 会话索引已存在后解析项目；解析失败由 store 回落到默认项目。
         project = await agent_loader.resolve_project(request.user_id, thread_id)
         project_token = set_project_context(project)
@@ -1716,6 +1866,11 @@ async def _stream_response_unlocked(
                                 "items": items,
                             }
                         )
+            task_chunk = _get_stream_task(chunk)
+            if task_chunk is not None:
+                # 任务启动事件只用于建立实例归属，不下发前端。
+                _register_task_delegation(task_chunk)
+                continue
             interrupt_values = _get_stream_interrupts(chunk)
             if interrupt_values:
                 for interrupt_value in interrupt_values:
@@ -1731,6 +1886,14 @@ async def _stream_response_unlocked(
             if stream_message is None:
                 custom_event = _get_custom_event(chunk)
                 if custom_event is not None:
+                    if custom_event.get("type") == "subagent_progress":
+                        # 进度事件同样按子图命名空间归属，前端据此挂到正确委派卡片。
+                        parent_id = _delegation_parent(
+                            str(custom_event.get("subagent") or ""),
+                            _stream_instance(chunk),
+                        )
+                        if parent_id:
+                            custom_event["parent_tool_call_id"] = parent_id
                     # PDCA 修正轮：丢弃上一版草稿的累计正文，避免 done 拼出两份回答。
                     # 草稿仍在缓冲区，从未渲染，所以这里只需丢弃，前端不会看到撤回。
                     if custom_event.get("type") == "pdc_revision":
@@ -1752,7 +1915,10 @@ async def _stream_response_unlocked(
             # 子 Agent 的事件不再丢弃：推理与工具过程要挂到委派节点下展示，
             # 但其正文不算主 Agent 的最终回答。
             is_subagent = _is_subagent_stream(source)
-            parent_tool_call_id = _delegation_parent(source) if is_subagent else ""
+            stream_instance = _stream_instance(chunk) if is_subagent else ""
+            parent_tool_call_id = (
+                _delegation_parent(source, stream_instance) if is_subagent else ""
+            )
             message_id = str(getattr(token, "id", None) or uuid.uuid4())
             tool_chunks = _get_tool_chunks(token)
 
@@ -1839,7 +2005,9 @@ async def _stream_response_unlocked(
                         "source": source,
                         "parent_tool_call_id": parent_tool_call_id,
                     }
-                    subagent_name = _get_subagent_name(args)
+                    # 参数分片可能把 subagent_type 拆开，必须用累计参数识别，
+                    # 否则同名并发委派会漏登记，事件全部落到最后一个节点。
+                    subagent_name = _get_subagent_name(tool_args_by_id[tool_call_id])
                     if subagent_name:
                         tool_subagent_names[tool_call_id] = subagent_name
                         args_event["subagent_name"] = subagent_name
@@ -1868,7 +2036,7 @@ async def _stream_response_unlocked(
                         if tool_call_id in ids:
                             ids.remove(tool_call_id)
                 result_parent = (
-                    _delegation_parent(source) if is_subagent else ""
+                    _delegation_parent(source, stream_instance) if is_subagent else ""
                 )
                 if tool_name == START_ASYNC_TASK_TOOL_NAME and tool_status != "error":
                     task_id = extract_async_task_id(getattr(token, "content", ""))
@@ -2114,6 +2282,22 @@ async def _stream_response_unlocked(
                     "step_traces": traces,
                 }
             )
+        # 标题任务已在首轮启动，这里只等结果；超时/失败保留本地截取兜底。
+        if title_task is not None:
+            try:
+                generated_title = await asyncio.wait_for(title_task, timeout=5)
+            except (asyncio.TimeoutError, TimeoutError):
+                title_task.cancel()
+                logger.info("会话标题生成超时，保留用户消息截取：%s", thread_id)
+            except Exception:
+                logger.debug("会话标题任务失败", exc_info=True)
+            if generated_title:
+                try:
+                    await agent_loader.update_session(
+                        request.user_id, thread_id, title=generated_title
+                    )
+                except Exception:
+                    logger.warning("写入会话标题失败：%s", thread_id, exc_info=True)
         yield _create_sse_message(
             {
                 "type": "done",
@@ -2127,6 +2311,8 @@ async def _stream_response_unlocked(
                 "final_message_id": final_message_id,
                 "round_limit": MAIN_AGENT_MODEL_RUN_LIMIT,
                 "duration_ms": int((time.monotonic() - turn_started) * 1000),
+                "session_title": generated_title
+                or make_session_title(str(getattr(request, "message", "") or "")),
             }
         )
     except Exception as exc:
@@ -2154,6 +2340,8 @@ async def _stream_response_unlocked(
             {"type": "error", "message": detail, "run_id": run_id}
         )
     finally:
+        if title_task is not None and not title_task.done():
+            title_task.cancel()
         await supervisor.aclose()
         if thread_token is not None:
             reset_project_thread(thread_token)
@@ -2530,3 +2718,4 @@ app.include_router(session_files_router)
 app.include_router(history_sessions_router)
 app.include_router(task_flow_router)
 app.include_router(asr_router)
+app.include_router(deepseek_router)

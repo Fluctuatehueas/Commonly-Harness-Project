@@ -1,17 +1,24 @@
-// 后端运行参数：思考模式 / 联网搜索 / 沙箱配置，写入 .env 后热更新
+// 后端运行参数：思考模式 / 思考强度 / 联网搜索 / 沙箱配置，写入 .env 后热更新
 import { API_BASE } from './client'
+
+/** DeepSeek reasoning_effort 四档；none 等价于关闭思考。 */
+export type ThinkingEffort = 'none' | 'low' | 'high' | 'max'
 
 export interface ModelSettings {
   model_name: string
   base_url: string
   has_api_key: boolean
   thinking_enabled: boolean
+  thinking_effort?: ThinkingEffort
   web_search_enabled: boolean
   quick_options_enabled: boolean
 }
 
 export type ModelSettingsPatch = Partial<
-  Pick<ModelSettings, 'thinking_enabled' | 'web_search_enabled' | 'quick_options_enabled'>
+  Pick<
+    ModelSettings,
+    'thinking_enabled' | 'thinking_effort' | 'web_search_enabled' | 'quick_options_enabled'
+  >
 >
 
 /** 全局 LLM 配置：写在 .env，所有未独立配置的 Agent 共用。 */

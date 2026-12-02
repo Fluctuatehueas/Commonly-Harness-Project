@@ -189,9 +189,12 @@ def _render_conventions() -> str:
             '`task_flow_step_update(step_id="<步骤 id>", status="running")`；'
             "完成时调用 "
             '`task_flow_step_update(step_id="<步骤 id>", status="done", summary="<该步产出摘要>")`。',
-            "3. 步骤缺少必需信息时（例如审查范围、目标文件未给出），"
-            "必须调用 `request_additional_info` 或 `request_user_choice` 询问用户，"
-            "禁止自行假设后继续。",
+            "3. 任务流执行中，任何需要用户回答的问题（缺少必需信息、确认范围、"
+            "选择方案、是否继续）都必须调用 `request_additional_info` 或 "
+            "`request_user_choice` 触发 HITL 暂停；禁止只在回答正文里反问，"
+            "也禁止用快捷选项让用户另起一条消息回复。没有调用 HITL 工具就结束本轮，"
+            "视为未完成任务流步骤；HITL 返回前不要继续执行依赖该信息的步骤，"
+            "也不要自行假设后跳过。",
             "4. 校验点步骤先自检产出是否满足指令与样例，再上报 done。",
             "5. 最终回答直接给出任务结果，不要复述步骤清单。",
         ]

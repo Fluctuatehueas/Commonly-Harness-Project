@@ -50,6 +50,15 @@ import type { IconName } from '@/components/console/icons'
 const display = useDisplayStore()
 const commands = useCommandsStore()
 const settings = useSettingsStore()
+
+// 思考强度由对话框右侧滑轨调节；设置页只回显当前档位，避免开关把档位重置。
+const EFFORT_LABELS: Record<string, string> = {
+  none: '关闭',
+  low: '低',
+  high: '高',
+  max: '最高',
+}
+const effortLabel = computed(() => EFFORT_LABELS[settings.thinkingEffort] || '高')
 const route = useRoute()
 
 // 从工作台自检跳转过来时，滚动并短暂高亮对应配置区块
@@ -569,13 +578,9 @@ onMounted(() => {
             <el-icon class="icon"><MagicStick /></el-icon>
             <span class="text">
               <strong>思考模式</strong>
-              <span>开启后模型返回推理内容（reasoning_content），轨迹树会流式展示</span>
+              <span>在对话框右侧滑轨调节；四档对应关闭 / 低 / 高 / 最高，轨迹树会流式展示推理内容</span>
             </span>
-            <el-switch
-              :model-value="settings.thinking"
-              :disabled="settings.saving || settings.online === false"
-              @update:model-value="(v: string | number | boolean) => settings.setThinking(Boolean(v))"
-            />
+            <span class="effort-chip">{{ effortLabel }}</span>
           </li>
           <li>
             <el-icon class="icon"><Connection /></el-icon>
@@ -1250,6 +1255,17 @@ onMounted(() => {
 .loading-text {
   font-size: 11px;
   color: var(--text-3);
+}
+
+.effort-chip {
+  flex: none;
+  padding: 3px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-cyan);
+  border: 1px solid rgba(55, 208, 196, 0.38);
+  border-radius: 999px;
+  background: rgba(55, 208, 196, 0.08);
 }
 
 .text strong {

@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿<script setup lang="ts">
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<script setup lang="ts">
 // 悬浮助手面板：独立不透明窗口，系统级拖拽与缩放交给 Electron。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -24,10 +24,12 @@ import MarkdownView from '@/components/chat/MarkdownView.vue'
 import MediaViewer from '@/components/chat/MediaViewer.vue'
 import InterruptCard from '@/components/chat/InterruptCard.vue'
 import CollapsibleText from '@/components/chat/CollapsibleText.vue'
+import ReasoningStream from '@/components/chat/ReasoningStream.vue'
 import FileTypeIcon from '@/components/chat/FileTypeIcon.vue'
 import ProducedFilesCard from '@/components/chat/ProducedFilesCard.vue'
 import TrajectoryTree from '@/components/chat/TrajectoryTree.vue'
 import CurrentAgentPicker from '@/components/chat/CurrentAgentPicker.vue'
+import ThinkingEffortSlider from '@/components/chat/ThinkingEffortSlider.vue'
 import { mapHistoryMessages, type HistoryPayload } from '@/components/chat/history'
 import { useChatStore, type ChatMsg } from '@/stores/chat'
 import { USER_ID, useSessionStore } from '@/stores/sessions'
@@ -38,7 +40,7 @@ import { useAgentStore } from '@/stores/agents'
 import { avatarGradient, avatarInitial } from '@/components/myagent/avatar'
 import { API_BASE } from '@/api/client'
 import { withdrawLatestMessage } from '@/api/chat'
-import { fetchFeedbackSettings } from '@/api/settings'
+import { fetchFeedbackSettings, type ThinkingEffort } from '@/api/settings'
 import {
   deleteContextFile,
   fetchContextFormats,
@@ -55,6 +57,13 @@ const sessions = useSessionStore()
 const display = useDisplayStore()
 const files = useFileStore()
 const settings = useSettingsStore()
+
+// 悬浮助手窗口通常很窄：窄屏时思考强度收进「工具」弹层，避免底部工具栏溢出。
+const narrowQuery = window.matchMedia('(max-width: 480px)')
+const isNarrow = ref(narrowQuery.matches)
+const syncNarrow = (event: MediaQueryListEvent) => {
+  isNarrow.value = event.matches
+}
 const agents = useAgentStore()
 
 // 每轮答复者：优先用该轮发送时绑定的 Agent，旧数据回落到当前选择。
@@ -195,14 +204,6 @@ async function createIntegrationSession(serverId: string): Promise<void> {
   const id = await sessions.createSession(null, serverId)
   if (!id) return
   await openThread(id)
-}
-
-async function openProjectConversations(projectId: string): Promise<void> {
-  const latest = sessions.sessions
-    .filter((item) => item.project_id === projectId)
-    .slice()
-    .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0]
-  if (latest) await openThread(latest.thread_id)
 }
 
 async function renameSession(threadId: string, value: string): Promise<void> {
@@ -647,8 +648,8 @@ const runner = useCommandRunner({
   },
 })
 
-function toggleThinking(value: boolean): void {
-  void settings.setThinking(value)
+function setThinkingEffort(value: ThinkingEffort): void {
+  void settings.setThinkingEffort(value)
 }
 
 function toggleWebSearch(value: boolean): void {
@@ -929,6 +930,33 @@ watch(navOpen, (open) => void onNavOpenChange(open))
 
 function turnDuration(turn: TurnView): number | undefined {
   return turn.user ? chat.turnDurations[turn.user.id] : undefined
+}
+
+/** 实时思考内容：本轮最后一条过程消息仍是 reasoning 时展示。 */
+function turnReasoning(turn: TurnView): string | null {
+  if (!turn.user) return turn.live ? '' : null
+  // 实时思考卡直接读原始消息流，不受轨迹树「推理内容」开关影响。
+  const messages = chat.messages
+  const start = messages.findIndex((item) => item.id === turn.user!.id)
+  if (start < 0) return turn.live ? '' : null
+  let last: ChatMsg | undefined
+  for (let index = start + 1; index < messages.length; index += 1) {
+    const message = messages[index]!
+    if (message.kind === 'user') break
+    if (
+      message.kind === 'reasoning' ||
+      message.kind === 'assistant' ||
+      message.kind === 'tool' ||
+      message.kind === 'subagent' ||
+      message.kind === 'interrupt'
+    ) {
+      last = message
+    }
+  }
+  if (!last) return turn.live ? '' : null
+  if (last.kind !== 'reasoning') return null
+  if (!turn.live && !last.streaming) return null
+  return last.content || ''
 }
 
 function turnFiles(turn: TurnView) {
@@ -1216,6 +1244,7 @@ watch(
 
 // ---------- 生命周期 ----------
 onMounted(async () => {
+  narrowQuery.addEventListener('change', syncNarrow)
   chat.demoMode = false
   void agents.load()
   void agents.loadGroups()
@@ -1246,6 +1275,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  narrowQuery.removeEventListener('change', syncNarrow)
   desktop?.reportRunningSessions([])
   for (const url of Object.values(previews.value)) URL.revokeObjectURL(url)
 })
@@ -1322,7 +1352,6 @@ onBeforeUnmount(() => {
                 @remove="removeSession"
                 @rename="renameSession"
                 @pin="togglePin"
-                @select-project="openProjectConversations"
                 @create-integration="createIntegrationSession"
                 @open-archived="openThread"
                 @archived-removed="() => undefined"
@@ -1486,6 +1515,11 @@ onBeforeUnmount(() => {
               </span>
               <strong class="agent-name">{{ turnAgent(turn).name }}</strong>
               <span v-if="turnAgent(turn).role" class="agent-role">{{ turnAgent(turn).role }}</span>
+            </div>
+
+            <!-- 实时思考流：首字到达即展示，正文或工具出现后自动收起 -->
+            <div v-if="turnReasoning(turn) !== null" class="as-row reasoning-row">
+              <ReasoningStream :text="turnReasoning(turn) || ''" :active="turn.live" />
             </div>
 
             <div v-if="turn.process.length || turn.live" class="as-row tree-row">
@@ -1709,15 +1743,14 @@ onBeforeUnmount(() => {
               <div v-if="modesOpen" class="composer-pop-mask" @click="modesOpen = false"></div>
               <Transition name="pop">
                 <div v-if="modesOpen" class="composer-pop">
-                  <label class="composer-pop-row">
-                    <span>思考模式</span>
-                    <el-switch
-                      :model-value="settings.thinking"
-                      size="small"
-                      :disabled="chat.sending || settings.saving"
-                      @update:model-value="(v: string | number | boolean) => toggleThinking(v === true)"
+                  <div v-if="isNarrow" class="composer-pop-row effort-row">
+                    <span>思考强度</span>
+                    <ThinkingEffortSlider
+                      :model-value="settings.thinkingEffort"
+                      :disabled="chat.sending || settings.online === false"
+                      @update:model-value="setThinkingEffort"
                     />
-                  </label>
+                  </div>
                   <label class="composer-pop-row">
                     <span>联网搜索</span>
                     <el-switch
@@ -1744,7 +1777,12 @@ onBeforeUnmount(() => {
             <CurrentAgentPicker :disabled="archivedActive" />
 
             <span class="composer-spacer"></span>
-            <span v-if="!speechRecording" class="composer-hint">Enter 发送</span>
+            <ThinkingEffortSlider
+              v-if="!isNarrow"
+              :model-value="settings.thinkingEffort"
+              :disabled="chat.sending || settings.online === false"
+              @update:model-value="setThinkingEffort"
+            />
             <button
               class="composer-tool speech-tool"
               :class="{ active: speechRecording }"
@@ -2509,6 +2547,14 @@ onBeforeUnmount(() => {
   padding-left: 2px;
 }
 
+.as-row.reasoning-row {
+  padding-left: 2px;
+}
+.as-row.reasoning-row > * {
+  flex: 1;
+  min-width: 0;
+}
+
 .as-row.ai {
   align-items: flex-start;
 }
@@ -2877,6 +2923,18 @@ onBeforeUnmount(() => {
 
 .file-input {
   display: none;
+}
+
+/* 窄屏时思考强度收进工具弹层：整行不当作可点击标签，避免误触 */
+.composer-pop-row.effort-row {
+  cursor: default;
+  gap: 10px;
+  padding-right: 4px;
+}
+
+.composer-pop-row.effort-row:hover {
+  background: transparent;
+  color: var(--text-2);
 }
 
 .composer-foot {
