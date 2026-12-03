@@ -37,6 +37,7 @@ export interface TrajectoryCompactionResult {
   saved_tokens?: number
   summary_tokens?: number
   summary_preview?: string
+  summary?: string
   history_file?: string
   anchors_total?: number
 }
@@ -48,6 +49,14 @@ export interface TrajectoryCompactionEvaluation {
   anchors_total?: number
   anchors_kept?: number
   retrieval_cost?: { reads?: number; tokens?: number }
+  consumption?: {
+    checked?: boolean
+    consumed?: boolean | null
+    observed_tokens?: number
+    expected_ceiling?: number
+    baseline_tokens?: number
+    reason?: string
+  }
   reason?: string
 }
 

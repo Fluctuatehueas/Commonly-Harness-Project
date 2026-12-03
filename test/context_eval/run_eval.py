@@ -143,6 +143,11 @@ def send_turn(
                 result["session_usage"] = event.get("session_usage") or {}
             elif event_type == "error":
                 result["error"] = str(event.get("message") or "")
+    if result["compactions"]:
+        # 本回合结束时的真实上下文占用，用于粗略判断压缩是否被消费。
+        turn_used = int((result.get("session_usage") or {}).get("context_used") or 0)
+        for item in result["compactions"]:
+            item["turn_context_used"] = turn_used
     return result
 
 

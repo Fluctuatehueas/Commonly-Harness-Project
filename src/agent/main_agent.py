@@ -40,6 +40,7 @@ from agent.user_data import (
     model_settings,
     user_skills_root,
 )
+from agent.context.budget import load_context_config
 from agent.project_context import current_project_optional
 from agent.project_files import read_project_skill
 from agent.quick_options import PROMPT_SECTION as QUICK_OPTIONS_SECTION
@@ -321,6 +322,8 @@ async def create_main_agent(
     sandbox_enabled = sandbox_backend is not None
 
     context = agent_context or AgentContextFactory.from_profile(agent_profile)
+    # 本轮构图固定用户级上下文配置快照；设置页保存后会重建 Agent 图。
+    user_context = load_context_config(user_id)
     # 命令系统绑定：只影响本轮构图，缓存键由 agent_loader 追加 binding hash。
     binding = dict(command_binding or {})
     bound_mcp_ids = [
@@ -612,13 +615,24 @@ async def create_main_agent(
         "`project.json` 与其它子目录禁止读写。\n"
         f"{host_policy}"
     )
-    # 任务流中的提问必须走 HITL，否则用户会以为流程卡住，步骤也无法续跑。
+    # HITL 是全局可用的通用能力；任务流只是“必须使用”的场景之一，不是启用条件。
     hitl_policy = (
-        "\n\n## 任务流中的人工介入（HITL）\n"
-        "- 收到【任务流规范】后，凡是需要用户补充信息、确认范围或做选择，"
+        "\n\n## 人工介入（HITL）\n"
+        "- `request_user_choice` 与 `request_additional_info` 在任何会话、任何时刻都可用，"
+        "不需要先命中任务流，也不需要等待【任务流规范】。\n"
+        "- 只要你觉得用 HITL 能把事情推进得更清楚，就直接用：关键信息缺失、目标有歧义、"
+        "存在多种合理解法、需要用户拍板技术/产品取舍、涉及高风险或不可逆操作、"
+        "或只能靠猜测继续时。给选项时附带推荐项与理由，一次只问最关键的一到两个问题。\n"
+        "- 不要因为「当前没有任务流」而犹豫，也不要用正文反问代替 HITL；"
+        "有 HITL 工具时优先用它收集用户决定。但也不必为了走流程而提问："
+        "信息充足、方向明确时直接推进。\n"
+        "- 一次需要确认多个独立问题时，用 `request_user_choice` 的 `questions` 数组"
+        "一次提交多张答题卡，每题可单独设置单选/多选；用户填完整份答卷后统一返回。"
+        "问题数量由你根据任务和信息缺口判断，不要为了凑数拆问，也不要分成多轮 HITL。\n"
+        "- 收到【任务流规范】后属于强制场景：流程内凡是需要用户补充信息、确认范围或做选择，"
         "必须调用 `request_user_choice` 或 `request_additional_info` 暂停并等待回复；"
-        "禁止只在回答正文里反问，也禁止让用户另起一条消息回答。\n"
-        "- 没有调用 HITL 工具就结束本轮，视为该步骤未完成；"
+        "禁止只在回答正文里反问，也禁止让用户另起一条消息回答。"
+        "没有调用 HITL 工具就结束本轮，视为该步骤未完成；"
         "HITL 返回前不要执行依赖该信息的步骤，也不要自行假设后跳过。\n"
     )
     # 时间感知改为按需工具：静态提示不会随秒级时间变化，避免破坏请求前缀缓存。
@@ -744,7 +758,14 @@ async def create_main_agent(
             ExperienceInjectionMiddleware(),
             PdcGuardMiddleware(summary_model),
             # 只读观测：上下文占用日志 + 过程轨迹落库，不修改 state。
-            ContextWindowMonitorMiddleWare(context_limit=effective_context_limit),
+            ContextWindowMonitorMiddleWare(
+                context_limit=effective_context_limit,
+                alert_threshold=(
+                    float(user_context["alert_threshold"])
+                    if user_context.get("alert_threshold") is not None
+                    else None
+                ),
+            ),
             # after_agent 把最终回答的 Token 消耗累计写入 Store（会话统计）。
             TokenUsageMiddleware(),
             # 轨迹结束事件落库后，再异步执行经验/归因/候选编排。
@@ -764,6 +785,8 @@ async def create_main_agent(
                 enable_compaction_tool=True,
                 # 压缩水位必须跟随本轮 Agent 的有效窗口，与轨迹/原始圆环口径一致。
                 context_limit=effective_context_limit,
+                # 用户级压缩配置快照（开关/水位/冷却/评估/裁判/心跳）。
+                user_context=user_context,
             ),
             # after_agent 阶段反序执行，最后写回用户长期偏好。
             MemoryUpdateMiddleware(summary_model),

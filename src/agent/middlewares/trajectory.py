@@ -529,6 +529,9 @@ class TrajectoryMiddleware(AgentMiddleware):
             return f"委派子任务：{subagent or tool_name}"
         if event_type == "hitl":
             if isinstance(args, dict):
+                questions = args.get("questions")
+                if isinstance(questions, list) and questions:
+                    return f"请求人工介入：{len(questions)} 个问题"
                 needed = str(args.get("information_needed", "")).strip()
                 if needed:
                     return f"请求人工介入：{needed[:80]}"

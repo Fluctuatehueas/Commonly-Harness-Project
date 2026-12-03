@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import agent.config as config
 
@@ -53,22 +54,80 @@ def _ratio(value: float, fallback: float) -> float:
     return number if 0 < number <= 1 else fallback
 
 
-def build_budget(window: int | None = None) -> ContextBudget:
+def load_context_config(user_id: str | None = None) -> dict[str, Any]:
+    """读取该用户生效的上下文压缩配置；配置不可用时返回空字典。
+
+    构图与手动压缩都要用到这份快照：只有读同一份配置，设置页的开关才会
+    真正影响运行中的中间件，而不是停留在“存了但没用”。
+    """
+    try:
+        from agent.identity import current_user_id
+        from agent.user_data import context_settings
+
+        return context_settings(user_id or current_user_id())
+    except Exception:  # noqa: BLE001 - 配置不可用时退回部署默认值
+        return {}
+
+
+@dataclass(frozen=True)
+class CompactionSettings:
+    """一次构图内固定下来的压缩运行参数（来源：用户配置 > 部署默认）。"""
+
+    enabled: bool
+    min_rounds: int
+    cooldown: int
+    max_defer: int
+    timeout_seconds: int
+    eval_enabled: bool
+    eval_judge: bool
+    heartbeat_seconds: int
+
+
+def build_compaction_settings(
+    user_context: dict[str, Any] | None = None,
+) -> CompactionSettings:
+    """把用户配置快照转成运行参数，非法值回退部署默认。"""
+    data = load_context_config() if user_context is None else user_context
+
+    def pick(key: str, default: Any) -> Any:
+        value = data.get(key)
+        return default if value is None else value
+
+    return CompactionSettings(
+        enabled=bool(pick("enabled", config.CONTEXT_COMPACT_ENABLED)),
+        min_rounds=max(int(pick("min_rounds", config.CONTEXT_COMPACT_MIN_ROUNDS)), 0),
+        cooldown=max(int(pick("cooldown", config.CONTEXT_COMPACT_COOLDOWN)), 0),
+        max_defer=max(int(pick("max_defer", config.CONTEXT_COMPACT_MAX_DEFER)), 0),
+        timeout_seconds=max(
+            int(pick("timeout_seconds", config.CONTEXT_COMPACT_TIMEOUT)), 1
+        ),
+        eval_enabled=bool(pick("eval_enabled", config.CONTEXT_COMPACT_EVAL_ENABLED)),
+        eval_judge=bool(pick("eval_judge", config.CONTEXT_COMPACT_EVAL_JUDGE)),
+        heartbeat_seconds=max(
+            int(pick("heartbeat_seconds", config.CONTEXT_COMPACT_HEARTBEAT)), 1
+        ),
+    )
+
+
+def build_budget(
+    window: int | None = None,
+    *,
+    user_context: dict[str, Any] | None = None,
+) -> ContextBudget:
     """按窗口推导软/硬水位与保留预算。
 
     输出预留 ``R = max(8000, 0.12 * window)``，剩余为可用预算 ``B``；
     soft/hard/keep 均是相对 ``B`` 的比例。比例非法时回退文档默认值。
     """
     # 预算跟随当前用户的模型窗口与压缩阈值，避免不同用户互相影响。
+    if user_context is None:
+        user_context = load_context_config()
     try:
         from agent.identity import current_user_id
-        from agent.user_data import context_settings, model_settings
+        from agent.user_data import model_settings
 
-        uid = current_user_id()
-        user_context = context_settings(uid)
-        user_window = model_settings(uid)["context_limit"]
+        user_window = model_settings(current_user_id())["context_limit"]
     except Exception:  # noqa: BLE001 - 配置不可用时退回部署默认值
-        user_context = {}
         user_window = config.MODEL_CONTEXT_LIMIT
     limit = max(int(window or user_window or config.MODEL_CONTEXT_LIMIT), 1)
     reserve = max(8000, int(limit * 0.12))

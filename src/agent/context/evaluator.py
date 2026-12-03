@@ -41,6 +41,46 @@ __SUMMARY__
 """
 
 
+def derive_consumption_from_trajectory(
+    events: list[dict[str, Any]],
+    index: int,
+) -> dict[str, Any] | None:
+    """从轨迹推断手动压缩是否被消费（读取时计算，零模型调用）。
+
+    手动压缩由聊天页按钮或 ``compact_conversation`` 工具触发，发生在两次
+    模型调用之间：压缩后的第一次调用仍携带压缩前的回执，第二次调用才反映
+    压缩后的真实输入。因此取压缩事件之后的前两条 model 事件做比较。
+
+    非手动压缩返回 ``None``（自动压缩由中间件在运行时直接判定）。
+    """
+    if index < 0 or index >= len(events):
+        return None
+    event = events[index]
+    if str((event.get("trigger") or {}).get("type")) != "manual":
+        return None
+
+    def used(item: dict[str, Any]) -> int:
+        return int((item.get("context") or {}).get("used_tokens") or 0)
+
+    models = [
+        item
+        for item in events[index + 1 :]
+        if str(item.get("type")) == "model"
+    ][:2]
+    if len(models) < 2:
+        return {"checked": False, "consumed": None, "reason": "pending_calls"}
+    baseline, observed = used(models[0]), used(models[1])
+    if baseline <= 0 or observed <= 0:
+        return {"checked": False, "consumed": None, "reason": "no_usage"}
+    return {
+        "checked": True,
+        "consumed": observed < int(baseline * 0.95),
+        "observed_tokens": observed,
+        "baseline_tokens": baseline,
+        "source": "trajectory",
+    }
+
+
 async def judge_compaction_timing(
     model: BaseChatModel,
     *,

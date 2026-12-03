@@ -46,7 +46,11 @@ from agent.config import (
     context_limit_for,
     get_summary_model,
 )
-from agent.context.budget import build_budget
+from agent.context.budget import (
+    build_budget,
+    build_compaction_settings,
+    load_context_config,
+)
 from agent.deepseek_api import generate_title as generate_session_title
 from agent.deepseek_api import resolve_endpoint as resolve_deepseek_endpoint
 from agent.middlewares.context_compaction import (
@@ -1158,6 +1162,22 @@ def _summarize_hitl_resume(payload: dict[str, Any]) -> tuple[str, str]:
             )
             return (f"拒绝：{reason}" if reason else "拒绝执行")[:160], "rejected"
         return "批准执行", "approved"
+
+    # 多问题 HITL：answers 是每张答题卡的作答。
+    answers = payload.get("answers")
+    if isinstance(answers, list) and answers:
+        rendered: list[str] = []
+        for index, item in enumerate(answers):
+            if not isinstance(item, dict):
+                continue
+            question_id = str(item.get("question_id") or f"q{index + 1}")
+            picked = item.get("selected")
+            choices = "/".join(str(choice) for choice in (picked or []))
+            note = str(item.get("free_text") or "").strip()
+            detail = " ".join(part for part in (choices, note) if part)
+            rendered.append(f"{question_id}={detail}" if detail else f"{question_id}=未填")
+        if rendered:
+            return (f"作答 {len(rendered)} 题：" + "；".join(rendered))[:160], "answered"
 
     parts: list[str] = []
     values = payload.get("values")
@@ -2618,13 +2638,17 @@ async def compact_chat(
             logger.warning("解析 Agent 模型配置失败，回退全局模型", exc_info=True)
             limit = int(context_limit_for(user_id))
             summary_model = get_summary_model(user_id)
-        budget = build_budget(limit)
+        # 手动压缩同样按该用户生效的配置执行（开关/超时/评估等）。
+        user_context = load_context_config(user_id)
+        compaction_settings = build_compaction_settings(user_context)
+        budget = build_budget(limit, user_context=user_context)
         try:
             result = await force_compact_messages(
                 summary_model=summary_model,
                 messages=messages,
                 event=event,
                 budget=budget,
+                settings=compaction_settings,
             )
         except Exception as exc:  # noqa: BLE001 - 摘要失败不破坏会话，返回可读错误
             logger.warning("手动压缩失败：thread=%s", thread_id, exc_info=True)
@@ -2684,6 +2708,7 @@ async def compact_chat(
             budget=budget,
             context_used_before=previous_used or None,
             context_used_after=context_used_after,
+            eval_enabled=compaction_settings.eval_enabled,
         )
         return {
             "status": "done",

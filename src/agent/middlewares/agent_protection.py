@@ -10,7 +10,7 @@ from langchain.agents.middleware import (
 )
 from langchain_core.language_models import BaseChatModel
 
-from agent.context.budget import build_budget
+from agent.context.budget import build_budget, build_compaction_settings
 from agent.middlewares.context_compaction import (
     HarnessCompactionToolMiddleware,
     HarnessContextCompactionMiddleware,
@@ -33,6 +33,7 @@ def build_agent_protection_middleware(
     tool_run_limit: int,
     enable_compaction_tool: bool = False,
     context_limit: int | None = None,
+    user_context: dict[str, Any] | None = None,
 ) -> list[Any]:
     """创建一套摘要和循环保护中间件。
 
@@ -43,11 +44,16 @@ def build_agent_protection_middleware(
     ``context_limit`` 是本轮 Agent 解析后的有效窗口（Agent → 组 → 全局）。
     必须透传：否则摘要中间件会按全局窗口计算水位，切换 Agent 后仍用旧窗口
     判断“是否该压缩”，表现为界面已满却不压缩。
+
+    ``user_context`` 是构图时该用户生效的上下文配置快照；软/硬水位、保留
+    预算与各开关（轮次、冷却、超时、评估、裁判、心跳）都以它为准，保证设置
+    页保存后重建 Agent 图即可生效，而不是只写不读。
     """
     summarization = HarnessContextCompactionMiddleware(
         summary_model,
         backend,
-        budget=build_budget(context_limit),
+        budget=build_budget(context_limit, user_context=user_context),
+        settings=build_compaction_settings(user_context),
     )
     middleware: list[Any] = [summarization]
     if enable_compaction_tool:

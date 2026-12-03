@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from api.agent_loader import agent_loader
 from agent.config import COMPACTION_SIGNING_KEY
+from agent.context.evaluator import derive_consumption_from_trajectory
 from agent.evolution.read_view import attach_atdp_views
 
 
@@ -58,6 +59,21 @@ def _attach_retrieval_cost(events: list[dict[str, Any]]) -> None:
                 break
         evaluation = dict(event.get("evaluation") or {})
         evaluation["retrieval_cost"] = {"reads": reads, "tokens": tokens}
+        event["evaluation"] = evaluation
+
+
+def _attach_consumption(events: list[dict[str, Any]]) -> None:
+    """手动压缩的消费性：用轨迹里的真实回执推导，运行时已判定的不再覆盖。"""
+    for index, event in enumerate(events):
+        if str(event.get("type")) != "compaction":
+            continue
+        evaluation = dict(event.get("evaluation") or {})
+        if evaluation.get("consumption"):
+            continue
+        derived = derive_consumption_from_trajectory(events, index)
+        if derived is None:
+            continue
+        evaluation["consumption"] = derived
         event["evaluation"] = evaluation
 
 
@@ -222,6 +238,7 @@ async def get_trajectory(
         events=events,
     )
     _attach_retrieval_cost(events)
+    _attach_consumption(events)
     _attach_integrity_check(events)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for event in events:

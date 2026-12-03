@@ -341,32 +341,59 @@ def get_system_info() -> dict[str, Any]:
 @basic_tool
 @tool
 def calculate(
-    expression: Annotated[str, "数学表达式，如 '2 + 3 * 4'"],
-) -> float:
-    """安全地计算数学表达式。"""
-    import ast
-    import operator
-    
+    expression: Annotated[str, "数学表达式，如 '2 + 3 * 4' 或 '1 - 2.718 ** (-1/(0.02*86))'"],
+) -> float | str:
+    """安全地计算数学表达式。
+
+    支持 + - * / // % **、括号与一元正负号。表达式不合法时返回错误说明字符串，
+    不抛异常，避免一个计算错误终止整轮回答。
+    """
     allowed_operators = {
         ast.Add: operator.add,
         ast.Sub: operator.sub,
         ast.Mult: operator.mul,
         ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
         ast.Pow: operator.pow,
     }
-    
-    def eval_node(node):
+
+    def eval_node(node: ast.AST):
         if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError("只支持数字常量")
             return node.value
-        elif isinstance(node, ast.BinOp) and type(node.op) in allowed_operators:
+        if isinstance(node, ast.UnaryOp):
+            operand = eval_node(node.operand)
+            if isinstance(node.op, ast.USub):
+                return -operand
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+            raise ValueError(f"不支持的一元运算: {type(node.op).__name__}")
+        if isinstance(node, ast.BinOp):
+            handler = allowed_operators.get(type(node.op))
+            if handler is None:
+                raise ValueError(f"不支持的运算符: {type(node.op).__name__}")
             left = eval_node(node.left)
             right = eval_node(node.right)
-            return allowed_operators[type(node.op)](left, right)
-        else:
-            raise ValueError(f"不支持的操作: {ast.dump(node)}")
-    
-    tree = ast.parse(expression, mode='eval')
-    return eval_node(tree.body)
+            if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+                raise ValueError("幂次过大，请缩小指数")
+            return handler(left, right)
+        raise ValueError(f"不支持的表达式: {ast.dump(node)}")
+
+    text = str(expression or "").strip()
+    if not text:
+        return "计算失败：表达式为空"
+    if len(text) > 500:
+        return "计算失败：表达式过长"
+    try:
+        tree = ast.parse(text, mode="eval")
+        result = eval_node(tree.body)
+    except (ValueError, SyntaxError, TypeError, ZeroDivisionError, OverflowError) as error:
+        return f"计算失败：{error}"
+    if isinstance(result, complex):
+        return "计算失败：结果不是实数"
+    return result
 @basic_tool
 @tool
 def format_json(

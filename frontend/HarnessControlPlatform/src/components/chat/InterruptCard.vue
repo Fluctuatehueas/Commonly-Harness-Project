@@ -12,6 +12,15 @@ interface HitlOption {
   recommended?: boolean
 }
 
+interface HitlQuestion {
+  id: string
+  question: string
+  options: HitlOption[]
+  allow_multiple: boolean
+  allow_free_text: boolean
+  required?: boolean
+}
+
 interface HitlField {
   name: string
   label: string
@@ -30,6 +39,8 @@ interface HitlRequest {
   description: string
   fields: HitlField[]
   options: HitlOption[]
+  /** 多问题模式：每张答题卡一个问题；为空时走单问题界面。 */
+  questions?: HitlQuestion[]
   allow_multiple: boolean
   allow_free_text: boolean
   submit_label: string
@@ -81,6 +92,55 @@ const selected = ref<string[]>([])
 const freeText = ref('')
 const formError = ref('')
 
+// ---------- 多问题模式：答题卡切换 ----------
+interface QuestionAnswer {
+  selected: string[]
+  freeText: string
+}
+const answers = reactive<Record<string, QuestionAnswer>>({})
+const currentIndex = ref(0)
+const navOpen = ref(false)
+const EMPTY_ANSWER: QuestionAnswer = { selected: [], freeText: '' }
+
+const questions = computed(() => hitlRequest.value?.questions || [])
+const isMultiQuestion = computed(() => questions.value.length > 0)
+const currentQuestion = computed<HitlQuestion | null>(
+  () => questions.value[currentIndex.value] || null,
+)
+
+function questionKey(question: HitlQuestion, index: number): string {
+  return question.id || `q${index + 1}`
+}
+
+function answerOf(question: HitlQuestion, index: number): QuestionAnswer {
+  return answers[questionKey(question, index)] || EMPTY_ANSWER
+}
+
+function ensureAnswer(question: HitlQuestion, index: number): QuestionAnswer {
+  const key = questionKey(question, index)
+  if (!answers[key]) answers[key] = { selected: [], freeText: '' }
+  return answers[key]!
+}
+
+const currentAnswer = computed<QuestionAnswer>(() => {
+  const question = currentQuestion.value
+  if (!question) return EMPTY_ANSWER
+  return answerOf(question, currentIndex.value)
+})
+
+const currentFreeText = computed({
+  get: () => currentAnswer.value.freeText,
+  set: (value: string) => {
+    const question = currentQuestion.value
+    if (!question) return
+    ensureAnswer(question, currentIndex.value).freeText = value
+  },
+})
+
+const answeredCount = computed(
+  () => questions.value.filter((question, index) => questionAnswered(question, index)).length,
+)
+
 watch(
   hitlRequest,
   (request) => {
@@ -91,9 +151,83 @@ watch(
     for (const field of request?.fields || []) {
       values[field.name] = field.default ?? (field.type === 'boolean' ? false : '')
     }
+    // 多问题模式：为每张答题卡准备独立作答槽，切换时不会互相覆盖。
+    for (const key of Object.keys(answers)) delete answers[key]
+    ;(request?.questions || []).forEach((question, index) => {
+      answers[questionKey(question, index)] = { selected: [], freeText: '' }
+    })
+    currentIndex.value = 0
+    navOpen.value = false
   },
   { immediate: true },
 )
+
+function optionPickedInQuestion(question: HitlQuestion, option: HitlOption): boolean {
+  const index = questions.value.indexOf(question)
+  return answerOf(question, index).selected.includes(option.value)
+}
+
+function toggleQuestionOption(question: HitlQuestion, option: HitlOption) {
+  const index = questions.value.indexOf(question)
+  const answer = ensureAnswer(question, index)
+  if (question.allow_multiple) {
+    const position = answer.selected.indexOf(option.value)
+    if (position >= 0) answer.selected.splice(position, 1)
+    else answer.selected.push(option.value)
+  } else {
+    answer.selected = [option.value]
+  }
+  formError.value = ''
+}
+
+function questionAnswered(question: HitlQuestion, index: number): boolean {
+  if (question.required === false) return true
+  const answer = answerOf(question, index)
+  return answer.selected.length > 0 || answer.freeText.trim().length > 0
+}
+
+function goQuestion(index: number) {
+  if (index < 0 || index >= questions.value.length) return
+  currentIndex.value = index
+  navOpen.value = false
+  formError.value = ''
+}
+
+function prevQuestion() {
+  goQuestion(currentIndex.value - 1)
+}
+
+function nextQuestion() {
+  goQuestion(currentIndex.value + 1)
+}
+
+function submitQuestionnaire() {
+  const request = hitlRequest.value
+  if (!request) return
+  const missing = questions.value.findIndex(
+    (question, index) => !questionAnswered(question, index),
+  )
+  if (missing >= 0) {
+    currentIndex.value = missing
+    navOpen.value = false
+    formError.value = `第 ${missing + 1} 题还没有作答`
+    return
+  }
+  formError.value = ''
+  chat.resume(
+    props.msg,
+    {
+      hitl_id: request.hitl_id,
+      answers: questions.value.map((question, index) => ({
+        question_id: questionKey(question, index),
+        selected: answerOf(question, index).selected,
+        free_text: answerOf(question, index).freeText,
+      })),
+      cancelled: false,
+    },
+    'answered',
+  )
+}
 
 function fieldOptions(field: HitlField): HitlOption[] {
   return field.options || []
@@ -238,6 +372,17 @@ function rejectHost() {
     <div class="glow"></div>
 
     <div class="head">
+      <button
+        v-if="isMultiQuestion"
+        class="q-nav-btn"
+        :class="{ open: navOpen }"
+        type="button"
+        title="切换答题卡"
+        @click="navOpen = !navOpen"
+      >
+        <AppIcon name="list" :size="13" />
+        <span class="q-nav-count">{{ currentIndex + 1 }}/{{ questions.length }}</span>
+      </button>
       <span class="icon">
         <AppIcon :name="isHostApproval || isApproval ? 'shield' : hitlRequest?.kind === 'choice' || hitlRequest?.kind === 'mixed' ? 'target' : 'message'" :size="15" />
       </span>
@@ -311,6 +456,92 @@ function rejectHost() {
         {{ metadataContext }}
       </p>
 
+      <!-- 多问题：每张答题卡一个问题，左上角导航可切换 -->
+      <template v-if="isMultiQuestion">
+        <div v-if="navOpen" class="q-nav-panel">
+          <button
+            v-for="(question, index) in questions"
+            :key="questionKey(question, index)"
+            type="button"
+            class="q-nav-item"
+            :class="{ active: index === currentIndex, done: questionAnswered(question, index) }"
+            @click="goQuestion(index)"
+          >
+            <span class="q-nav-no">{{ index + 1 }}</span>
+            <span class="q-nav-text">{{ question.question }}</span>
+            <span class="q-nav-state">
+              {{ questionAnswered(question, index) ? '已答' : '待答' }}
+            </span>
+          </button>
+        </div>
+
+        <div class="q-sheet-bar">
+          <span>第 {{ currentIndex + 1 }} / {{ questions.length }} 题</span>
+          <span>{{ answeredCount }} / {{ questions.length }} 已答</span>
+        </div>
+
+        <div v-if="currentQuestion" class="q-sheet">
+          <p class="q-title">{{ currentQuestion.question }}</p>
+          <p class="q-hint">
+            {{ currentQuestion.allow_multiple ? '可多选' : '单选' }}
+            <template v-if="currentQuestion.required === false"> · 可跳过</template>
+          </p>
+          <div v-if="currentQuestion.options.length" class="chips">
+            <button
+              v-for="opt in currentQuestion.options"
+              :key="opt.value"
+              type="button"
+              class="chip option"
+              :class="{
+                on: optionPickedInQuestion(currentQuestion, opt),
+                rec: opt.recommended,
+              }"
+              :disabled="Boolean(resolved)"
+              :title="opt.description || ''"
+              @click="toggleQuestionOption(currentQuestion, opt)"
+            >
+              <span>{{ opt.label }}</span>
+              <em v-if="opt.recommended">推荐</em>
+            </button>
+          </div>
+          <textarea
+            v-if="currentQuestion.allow_free_text && !resolved"
+            v-model="currentFreeText"
+            rows="2"
+            placeholder="补充说明（可选）"
+          ></textarea>
+        </div>
+
+        <p v-if="formError" class="form-error">{{ formError }}</p>
+
+        <div v-if="!resolved" class="actions">
+          <button
+            class="ghost-btn"
+            type="button"
+            :disabled="currentIndex === 0"
+            @click="prevQuestion"
+          >
+            上一题
+          </button>
+          <button
+            v-if="currentIndex < questions.length - 1"
+            class="ghost-btn"
+            type="button"
+            @click="nextQuestion"
+          >
+            下一题
+          </button>
+          <button class="primary" type="button" @click="submitQuestionnaire">
+            {{ hitlRequest.submit_label || '提交答卷' }}
+            <AppIcon name="arrowRight" :size="13" />
+          </button>
+          <button class="ghost-btn" type="button" @click="cancelHitl">
+            {{ hitlRequest.cancel_label || '取消' }}
+          </button>
+        </div>
+      </template>
+
+      <template v-else>
       <div v-for="field in hitlRequest.fields" :key="field.name" class="field">
         <label>
           {{ field.label || field.name }}
@@ -402,6 +633,7 @@ function rejectHost() {
           {{ hitlRequest.cancel_label || '取消' }}
         </button>
       </div>
+      </template>
     </template>
 
     <!-- 旧版补充信息 -->
@@ -475,6 +707,153 @@ function rejectHost() {
   align-items: center;
   gap: 8px;
   font-size: 13px;
+}
+
+/* 标题在窄卡片里优先让位给进度与状态，超出省略 */
+.head strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 左上角答题卡导航：图标 + 当前进度 */
+.q-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  flex: none;
+  color: var(--accent-cyan);
+  border: 1px solid rgba(53, 224, 255, 0.32);
+  border-radius: 7px;
+  background: rgba(53, 224, 255, 0.08);
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.q-nav-btn:hover,
+.q-nav-btn.open {
+  background: rgba(53, 224, 255, 0.18);
+  border-color: rgba(53, 224, 255, 0.55);
+}
+
+.q-nav-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+
+.q-nav-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+  padding: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(6, 13, 28, 0.55);
+}
+
+.q-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  font-family: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  color: var(--text-2);
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.q-nav-item:hover {
+  color: var(--text-1);
+  background: var(--bg-hover);
+}
+
+.q-nav-item.active {
+  color: var(--text-1);
+  background: rgba(53, 224, 255, 0.1);
+}
+
+.q-nav-no {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-3);
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+}
+
+.q-nav-item.done .q-nav-no {
+  color: var(--green);
+  border-color: rgba(80, 220, 150, 0.42);
+}
+
+.q-nav-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.q-nav-state {
+  flex: none;
+  font-size: 9.5px;
+  color: var(--text-3);
+}
+
+.q-nav-item.done .q-nav-state {
+  color: var(--green);
+}
+
+.q-sheet-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.q-sheet {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(6, 13, 28, 0.5);
+}
+
+.q-title {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-1);
+}
+
+.q-hint {
+  margin: 4px 0 0;
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.q-sheet .chips {
+  margin-top: 8px;
 }
 
 .icon {

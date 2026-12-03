@@ -28,6 +28,21 @@ class HitlOption(BaseModel):
     recommended: bool = False
 
 
+class HitlQuestion(BaseModel):
+    """一张答题卡：一个问题及单选/多选选项。
+
+    ``request_user_choice`` 支持一次提交多张答题卡；``id`` 用于回读答案，
+    留空时由工具按顺序生成 ``q1`` / ``q2``。
+    """
+
+    id: str = ""
+    question: str
+    options: list[HitlOption] = Field(default_factory=list)
+    allow_multiple: bool = False
+    allow_free_text: bool = True
+    required: bool = True
+
+
 class HitlField(BaseModel):
     """表单字段。"""
 
@@ -54,11 +69,21 @@ class HitlRequest(BaseModel):
     description: str = ""
     fields: list[HitlField] = Field(default_factory=list)
     options: list[HitlOption] = Field(default_factory=list)
+    # 多问题模式：每张答题卡一个问题，前端可切换后统一提交。
+    questions: list[HitlQuestion] = Field(default_factory=list)
     allow_multiple: bool = False
     allow_free_text: bool = True
     submit_label: str = "提交"
     cancel_label: str = "取消"
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class HitlAnswer(BaseModel):
+    """一张答题卡的用户作答。"""
+
+    question_id: str = ""
+    selected: list[str] = Field(default_factory=list)
+    free_text: str = ""
 
 
 class HitlResponse(BaseModel):
@@ -68,6 +93,7 @@ class HitlResponse(BaseModel):
     values: dict[str, Any] = Field(default_factory=dict)
     selected: list[str] = Field(default_factory=list)
     free_text: str = ""
+    answers: list[HitlAnswer] = Field(default_factory=list)
     cancelled: bool = False
 
 
@@ -78,6 +104,17 @@ RESUME_SCHEMA: dict[str, Any] = {
         "values": {"type": "object"},
         "selected": {"type": "array", "items": {"type": "string"}},
         "free_text": {"type": "string"},
+        "answers": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "question_id": {"type": "string"},
+                    "selected": {"type": "array", "items": {"type": "string"}},
+                    "free_text": {"type": "string"},
+                },
+            },
+        },
         "cancelled": {"type": "boolean"},
     },
     "required": ["hitl_id"],
@@ -137,16 +174,19 @@ def build_choice_request(
     options: list[HitlOption],
     allow_multiple: bool = False,
     allow_free_text: bool = True,
+    questions: list[HitlQuestion] | None = None,
     metadata: dict[str, Any] | None = None,
     hitl_id: str = "",
 ) -> HitlRequest:
-    """构造推荐选项请求。"""
+    """构造推荐选项请求；``questions`` 非空时表示多张答题卡。"""
+    question_list = list(questions or [])
     return HitlRequest(
         hitl_id=hitl_id or new_hitl_id(),
-        kind="mixed" if allow_free_text else "choice",
+        kind="mixed" if allow_free_text or question_list else "choice",
         title=title,
         description=description,
         options=list(options),
+        questions=question_list,
         allow_multiple=allow_multiple,
         allow_free_text=allow_free_text,
         metadata=dict(metadata or {}),
@@ -160,11 +200,26 @@ def parse_hitl_response(value: Any) -> HitlResponse:
     if not isinstance(value, dict):
         return HitlResponse()
     selected = value.get("selected")
+    answers: list[HitlAnswer] = []
+    raw_answers = value.get("answers")
+    if isinstance(raw_answers, list):
+        for item in raw_answers:
+            if not isinstance(item, dict):
+                continue
+            picked = item.get("selected")
+            answers.append(
+                HitlAnswer(
+                    question_id=str(item.get("question_id") or item.get("id") or ""),
+                    selected=[str(choice) for choice in (picked or [])],
+                    free_text=str(item.get("free_text") or ""),
+                )
+            )
     return HitlResponse(
         hitl_id=str(value.get("hitl_id") or ""),
         values=dict(value.get("values") or {}),
         selected=[str(item) for item in (selected or [])],
         free_text=str(value.get("free_text") or ""),
+        answers=answers,
         cancelled=bool(value.get("cancelled", False)),
     )
 
@@ -186,5 +241,6 @@ def response_text(response: HitlResponse) -> str:
         "values": response.values,
         "selected": response.selected,
         "free_text": response.free_text,
+        "answers": [answer.model_dump() for answer in response.answers],
     }
     return json.dumps(payload, ensure_ascii=False)

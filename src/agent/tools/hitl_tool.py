@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from agent.hitl import (
     HitlField,
     HitlOption,
+    HitlQuestion,
     build_choice_request,
     build_information_request,
     interrupt_payload,
@@ -104,6 +105,9 @@ def request_additional_info(
 ) -> str:
     """暂停当前任务，要求用户补充继续执行所需的信息。
 
+    任何会话、任何时刻都可调用；不需要先命中任务流。信息缺失且会影响结果时优先用它，
+    不要在回答正文里反问，也不要让用户另起一条消息补充。
+
     Args:
         information_needed: 需要用户补充的内容及原因。
         context: 可选的已知上下文，帮助用户判断如何补充。
@@ -136,37 +140,126 @@ class ChoiceOptionInput(BaseModel):
     recommended: bool = Field(default=False, description="是否为推荐项")
 
 
-class UserChoiceInput(BaseModel):
-    """推荐选项请求。"""
+class QuestionInput(BaseModel):
+    """一张答题卡：一个问题及其选项。"""
 
+    id: str = Field(
+        default="",
+        description="稳定的问题 ID（如 language、scope），便于回读答案；留空按 q1、q2 生成",
+    )
     question: str = Field(description="需要用户决定的问题")
-    options: list[ChoiceOptionInput] = Field(description="2-5 个候选方案")
+    options: list[ChoiceOptionInput] = Field(description="2-5 个候选选项")
     allow_multiple: bool = Field(default=False, description="是否允许多选")
     allow_free_text: bool = Field(default=True, description="是否允许补充自由文本")
+    required: bool = Field(default=True, description="是否必须作答")
+
+
+class UserChoiceInput(BaseModel):
+    """推荐选项请求：单问题用 question/options，多问题用 questions。"""
+
+    question: str = Field(
+        default="",
+        description="单问题模式的问题文本；使用 questions 时可留空",
+    )
+    options: list[ChoiceOptionInput] = Field(
+        default_factory=list,
+        description="单问题模式的 2-5 个候选方案；使用 questions 时可留空",
+    )
+    questions: list[QuestionInput] = Field(
+        default_factory=list,
+        description="多问题模式：一次提交多张答题卡，每题可独立设置单选/多选",
+    )
+    allow_multiple: bool = Field(default=False, description="单问题模式下是否允许多选")
+    allow_free_text: bool = Field(default=True, description="单问题模式下是否允许补充自由文本")
     context: str = Field(default="", description="可选上下文")
 
 
 @tool(args_schema=UserChoiceInput)
 def request_user_choice(
-    question: str,
-    options: list[ChoiceOptionInput],
+    question: str = "",
+    options: list[ChoiceOptionInput] | None = None,
+    questions: list[QuestionInput] | None = None,
     allow_multiple: bool = False,
     allow_free_text: bool = True,
     context: str = "",
 ) -> str:
-    """暂停任务，给用户一组推荐选项供其选择（可附带自由文本）。"""
+    """暂停任务，给用户一组推荐选项供其选择（可附带自由文本）。
+
+    任何会话、任何时刻都可调用；不需要先命中任务流。单问题时用 question/options；
+    需要一次确认多个独立问题时，用 questions 传入多张答题卡（每题可单独单选/多选），
+    用户填写完整答卷后统一返回，避免多轮往返。问题数量由你根据任务需要决定。
+    """
+    single_options = [
+        HitlOption(
+            value=item.value,
+            label=item.label,
+            description=item.description,
+            recommended=item.recommended,
+        )
+        for item in (options or [])
+    ]
+
+    # 多问题模式：规范化 ID，保证同一请求在中断重放后仍然稳定。
+    normalized: list[HitlQuestion] = []
+    seen_ids: set[str] = set()
+    for index, item in enumerate(questions or []):
+        text = str(item.question or "").strip()
+        if not text:
+            continue
+        question_id = str(item.id or f"q{index + 1}").strip() or f"q{index + 1}"
+        if question_id in seen_ids:
+            question_id = f"{question_id}-{index + 1}"
+        seen_ids.add(question_id)
+        normalized.append(
+            HitlQuestion(
+                id=question_id,
+                question=text,
+                options=[
+                    HitlOption(
+                        value=choice.value,
+                        label=choice.label,
+                        description=choice.description,
+                        recommended=choice.recommended,
+                    )
+                    for choice in item.options
+                ],
+                allow_multiple=item.allow_multiple,
+                allow_free_text=item.allow_free_text,
+                required=item.required,
+            )
+        )
+
+    if normalized:
+        request = build_choice_request(
+            title="需要你选择",
+            description=question or "请完成下面的问题",
+            options=[],
+            questions=normalized,
+            allow_free_text=any(item.allow_free_text for item in normalized),
+            metadata={"context": context},
+        )
+        instruction = (
+            f"{json.dumps([item.model_dump() for item in normalized], ensure_ascii=False, sort_keys=True)}"
+            f"|{context}"
+        )
+        return _resume(request, name="request_user_choice", instruction=instruction)
+
+    if not question.strip() and not single_options:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": {
+                    "code": "EMPTY_QUESTION",
+                    "message": "至少需要一个问题（question）或一个候选项（options）",
+                },
+            },
+            ensure_ascii=False,
+        )
+
     request = build_choice_request(
         title="需要你选择",
         description=question,
-        options=[
-            HitlOption(
-                value=item.value,
-                label=item.label,
-                description=item.description,
-                recommended=item.recommended,
-            )
-            for item in options
-        ],
+        options=single_options,
         allow_multiple=allow_multiple,
         allow_free_text=allow_free_text,
         metadata={"context": context},
@@ -176,7 +269,7 @@ def request_user_choice(
         name="request_user_choice",
         instruction=(
             f"{question}|"
-            f"{json.dumps([item.model_dump() for item in options], ensure_ascii=False)}|"
+            f"{json.dumps([item.model_dump() for item in single_options], ensure_ascii=False)}|"
             f"{context}"
         ),
     )

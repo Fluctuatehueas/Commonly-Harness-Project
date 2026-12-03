@@ -34,19 +34,15 @@ from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain.agents.middleware.types import ExtendedModelResponse
 from langchain_core.messages import HumanMessage
 from agent.context.anchors import Anchor, extract_anchors, message_text, render_anchor_block
-from agent.context.budget import ContextBudget, build_budget
-from agent.context.evaluator import evaluate_compaction, judge_compaction_timing
-from agent.config import (
-    COMPACTION_SIGNING_KEY,
-    CONTEXT_COMPACT_COOLDOWN,
-    CONTEXT_COMPACT_ENABLED,
-    CONTEXT_COMPACT_EVAL_ENABLED,
-    CONTEXT_COMPACT_EVAL_JUDGE,
-    CONTEXT_COMPACT_HEARTBEAT,
-    CONTEXT_COMPACT_MAX_DEFER,
-    CONTEXT_COMPACT_MIN_ROUNDS,
-    CONTEXT_COMPACT_TIMEOUT,
+from agent.context.budget import (
+    CompactionSettings,
+    ContextBudget,
+    build_budget,
+    build_compaction_settings,
 )
+from agent.context.evaluator import evaluate_compaction, judge_compaction_timing
+from agent.config import COMPACTION_SIGNING_KEY
+from agent.middlewares.trajectory import _usage_tokens
 from agent.trajectory_store import (
     append_trajectory_event,
     truncate_text,
@@ -58,6 +54,11 @@ logger = logging.getLogger(__name__)
 # 摘要生成期间把本次锚点传给 ``_acreate_summary``，避免再算一次。
 _CURRENT_ANCHORS: ContextVar[list[Anchor] | None] = ContextVar(
     "context_compaction_anchors", default=None
+)
+# 命中真实回执水位时，强制基类执行摘要；否则基类按估算值可能判定“不需要压缩”，
+# 导致本次压缩空转（状态记为 skipped）。
+_FORCE_SUMMARIZE: ContextVar[bool] = ContextVar(
+    "context_compaction_force", default=False
 )
 
 
@@ -73,6 +74,8 @@ _CURRENT_COMPACTION_ID: ContextVar[str] = ContextVar(
 # 后台 LLM 时机裁判任务需持有强引用，避免被事件循环提前回收。
 _JUDGE_TASKS: set[asyncio.Task[Any]] = set()
 _AUTOTUNE_TASKS: set[asyncio.Task[Any]] = set()
+# 压缩消费性校验的异步回写任务，同样需要强引用。
+_VERIFY_TASKS: set[asyncio.Task[Any]] = set()
 
 # 完整性摘要只覆盖稳定字段；评估结果会被异步更新，不能参与哈希。
 _INTEGRITY_FIELDS = (
@@ -83,6 +86,8 @@ _INTEGRITY_FIELDS = (
     "start",
     "end",
 )
+# 轨迹里保留的完整摘要上限；模型输出通常远小于该值。
+_SUMMARY_FULL_LIMIT = 20_000
 
 
 def _event_integrity(event: dict[str, Any]) -> dict[str, Any]:
@@ -106,6 +111,57 @@ def _event_integrity(event: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _last_ai_input_tokens(messages: list[Any]) -> int:
+    """只取最后一条 AI 消息的真实输入 Token，不回退到更早的消息。
+
+    ``_latest_input_tokens`` 会跳过没有回执的 AI 消息继续向前找；对触发判定
+    可以接受，但消费性校验必须严格对齐“压缩后那一次调用”，回退到更早的
+    AI 消息会拿到压缩前的旧值，误判为未生效。
+    """
+    for message in reversed(messages):
+        if getattr(message, "type", None) == "ai":
+            return max(int(_usage_tokens(message).get("input") or 0), 0)
+    return 0
+
+
+def _consumption_verdict(
+    *,
+    estimate_before: int,
+    estimate_after: int,
+    real_before: int,
+    real_after: int,
+) -> dict[str, Any]:
+    """判断压缩结果是否真的被后续请求消费。
+
+    评估只看产物（锚点、摘要、估算 token）无法发现“摘要没被用上”，因此这里
+    用压缩前后两次模型回执的真实输入做核对：以同一时刻“真实 - 估算”的固定
+    开销（系统提示 / 工具 schema / 分词器差异）校准压缩后上限，再比对下一次
+    调用的真实输入。缺少任一真实回执时返回未校验，不误判。
+    """
+    if real_after <= 0:
+        return {
+            "checked": False,
+            "consumed": None,
+            "reason": "no_after_usage",
+        }
+    if real_before <= 0:
+        return {
+            "checked": False,
+            "consumed": None,
+            "observed_tokens": real_after,
+            "reason": "no_before_usage",
+        }
+    overhead = max(real_before - estimate_before, 0)
+    ceiling = estimate_after + overhead
+    return {
+        "checked": True,
+        "consumed": real_after <= int(ceiling * 1.05),
+        "observed_tokens": real_after,
+        "expected_ceiling": ceiling,
+        "baseline_tokens": real_before,
+    }
+
+
 @dataclass
 class _ThreadState:
     """按 thread 记录的轻量触发状态。"""
@@ -114,6 +170,10 @@ class _ThreadState:
     last_compact_call: int = -10_000
     defer_count: int = 0
     last_human_count: int = 0
+    # 压缩后待校验的“是否被消费”：在下一次模型调用时用真实回执核对。
+    pending_verify: dict[str, Any] | None = None
+    # 上一次模型调用时有效视图的估算值，用于校准“真实 - 估算”的固定开销。
+    last_estimate: int = 0
 
 
 @dataclass(frozen=True)
@@ -227,9 +287,10 @@ async def _heartbeat_loop(
     compaction_id: str,
     phase_getter: Callable[[], str],
     started_mono: float,
+    interval_seconds: int,
 ) -> None:
     """摘要期间周期性发进度事件，维持 SSE 活跃并支撑前端断线检测。"""
-    interval = max(int(CONTEXT_COMPACT_HEARTBEAT), 2)
+    interval = max(int(interval_seconds), 2)
     try:
         while True:
             await asyncio.sleep(interval)
@@ -268,6 +329,7 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
         backend: Any,
         *,
         budget: ContextBudget | None = None,
+        settings: CompactionSettings | None = None,
     ) -> None:
         resolved = budget or build_budget()
         # 显式 token 阈值：不再受模型 profile 的 1M 窗口影响。
@@ -278,6 +340,8 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
             keep=("tokens", resolved.keep),
         )
         self._budget = resolved
+        # 构图时固定的用户级参数；设置页保存后重建 Agent 图才会更新。
+        self._settings = settings or build_compaction_settings()
         self._states: dict[str, _ThreadState] = {}
         # compaction_id -> 当前阶段 / 心跳任务
         self._phase_by_id: dict[str, str] = {}
@@ -291,7 +355,7 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
         try:
             summary = await asyncio.wait_for(
                 super()._acreate_summary(messages_to_summarize),
-                timeout=CONTEXT_COMPACT_TIMEOUT,
+                timeout=self._settings.timeout_seconds,
             )
         except Exception as exc:
             raise CompactionSummaryError(f"{type(exc).__name__}: {exc}") from exc
@@ -322,6 +386,7 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
                 compaction_id,
                 lambda: self._phase_by_id.get(compaction_id, "compacting"),
                 started_mono,
+                self._settings.heartbeat_seconds,
             )
         )
         self._heartbeat_by_id[compaction_id] = task
@@ -333,6 +398,77 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
         self._phase_by_id.pop(compaction_id, None)
 
     # ---------- 触发策略 ----------
+
+    def _should_summarize(self, messages: list[Any], total_tokens: int) -> bool:
+        """真实回执命中水位时强制摘要。
+
+        基类按 ``count_tokens_approximately`` 判定，估算值低于软水位时会跳过
+        摘要，而本中间件已用真实回执判定需要压缩；此时必须越过基类的估算判定，
+        否则会出现“触发了压缩但什么都没做”。
+        """
+        if _FORCE_SUMMARIZE.get():
+            return True
+        return super()._should_summarize(messages, total_tokens)
+
+    def _resolve_pending_verify(
+        self,
+        state: _ThreadState,
+        observed_tokens: int,
+    ) -> None:
+        """用下一次模型调用的真实回执，核对上一次压缩是否被消费。
+
+        压缩调用本身一定应用了摘要视图，真正风险在“下一次调用是否退回全量
+        历史”。因此校验点放在压缩后的第一次调用入口：此时入参里的
+        ``observed_tokens`` 正是压缩那次调用的真实输入。
+        """
+        pending = state.pending_verify
+        if pending is None:
+            return
+        if observed_tokens <= 0:
+            # 个别模型不回传 usage，最多等下一次调用，避免一直挂着。
+            pending["attempts"] = int(pending.get("attempts") or 0) + 1
+            if pending["attempts"] < 2:
+                return
+        state.pending_verify = None
+        verdict = _consumption_verdict(
+            estimate_before=int(pending.get("estimate_before") or 0),
+            estimate_after=int(pending.get("estimate_after") or 0),
+            real_before=int(pending.get("real_before") or 0),
+            real_after=max(observed_tokens, 0),
+        )
+        if verdict.get("consumed") is False:
+            logger.warning(
+                "[ContextCompaction] 压缩结果疑似未被消费：compaction=%s "
+                "observed=%s ceiling=%s",
+                pending.get("compaction_id"),
+                verdict.get("observed_tokens"),
+                verdict.get("expected_ceiling"),
+            )
+        recorded = pending.get("recorded")
+        if not recorded:
+            return
+        task = asyncio.create_task(self._write_consumption(recorded, verdict))
+        _VERIFY_TASKS.add(task)
+        task.add_done_callback(_VERIFY_TASKS.discard)
+
+    async def _write_consumption(
+        self,
+        recorded: dict[str, Any],
+        verdict: dict[str, Any],
+    ) -> None:
+        """把消费性校验结果补写进压缩回执。"""
+        event = {key: value for key, value in recorded.items() if not key.startswith("_")}
+        evaluation = dict(event.get("evaluation") or {})
+        evaluation["consumption"] = verdict
+        event["evaluation"] = evaluation
+        # 回写到共享快照，避免与异步 LLM 裁判互相覆盖。
+        recorded["evaluation"] = evaluation
+        await update_trajectory_event(
+            recorded.get("_store"),
+            user_id=str(recorded.get("_user_id") or ""),
+            thread_id=str(recorded.get("_thread_id") or ""),
+            event=event,
+        )
 
     def _state_for(self, thread_id: str) -> _ThreadState:
         return self._states.setdefault(thread_id, _ThreadState())
@@ -348,11 +484,14 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
         context = getattr(request.runtime, "context", None)
         human_count = _count_humans(messages)
 
-        if not CONTEXT_COMPACT_ENABLED:
+        if not self._settings.enabled:
             return _Decision(False, False, False, "disabled")
         # 首次压缩前要求最少轮次；压缩后摘要会折叠历史用户消息，
         # 不能再用当前消息里的 human 数量判断，否则长任务无法二次压缩。
-        if state.last_compact_call < 0 and human_count < CONTEXT_COMPACT_MIN_ROUNDS:
+        if (
+            state.last_compact_call < 0
+            and human_count < self._settings.min_rounds
+        ):
             return _Decision(False, False, False, "too_short")
 
         forced = total >= self._budget.hard
@@ -365,10 +504,10 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
             return _Decision(False, False, False, "hitl_pending")
 
         if not forced:
-            if state.calls - state.last_compact_call < CONTEXT_COMPACT_COOLDOWN:
+            if state.calls - state.last_compact_call < self._settings.cooldown:
                 return _Decision(False, False, False, "cooldown")
             busy = _tool_loop_depth(messages) >= 3 or _last_ai_has_tool_calls(messages)
-            if busy and state.defer_count < CONTEXT_COMPACT_MAX_DEFER:
+            if busy and state.defer_count < self._settings.max_defer:
                 return _Decision(False, False, True, "busy")
             if busy:
                 return _Decision(True, True, False, "defer_limit")
@@ -390,10 +529,19 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
 
         effective = self._get_effective_messages(request)
         before = self._count_tokens(effective, request.system_message, request.tools)
+        # 上一次调用的估算值，与 ``reported`` 对应同一次请求，用于消费性校准。
+        previous_estimate = state.last_estimate
+        state.last_estimate = before
+        # 触发判定优先用模型回执的真实输入：近似计数器（4 字符/token）对中文
+        # 与代码会低估 15%~40%，按估算判定会让真实占用已过软/硬水位却不压缩。
+        reported = _last_ai_input_tokens(effective)
+        # 上次压缩后的第一次调用：用真实回执核对压缩是否真的被消费。
+        self._resolve_pending_verify(state, reported)
+        usage = reported or before
         decision = self._decide(
             request=request,
             messages=effective,
-            total=before,
+            total=usage,
             state=state,
         )
         if not decision.compact:
@@ -403,14 +551,16 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
                     "[ContextCompaction] thread=%s defer=%s used=%d soft=%d",
                     thread_id,
                     decision.reason,
-                    before,
+                    usage,
                     self._budget.soft,
                 )
-            return await handler(request)
+            # 必须下发应用过 ``_summarization_event`` 的视图，否则摘要只在
+            # 压缩那一次调用生效，下一次调用又会把全量历史发给模型。
+            return await handler(request.override(messages=effective))
 
         cutoff = self._determine_cutoff_index(effective)
         if cutoff <= 0:
-            return await handler(request)
+            return await handler(request.override(messages=effective))
 
         to_summarize, preserved = self._partition_messages(effective, cutoff)
         anchors = extract_anchors(effective, extra=_control_anchors(context))
@@ -466,6 +616,27 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
             )
             skipped = len(modified_messages) >= len(effective) and after >= before - 1000
             duration_ms = int((time.monotonic() - started_mono) * 1000)
+            summary_text = message_text(modified_messages[0]) if modified_messages else ""
+            summary_tokens = (
+                self._count_tokens([modified_messages[0]], None, None)
+                if modified_messages
+                else 0
+            )
+            # 评估结果随结束事件一起下发，前端据此在轨迹里留一条可读条目。
+            evaluation = (
+                evaluate_compaction(
+                    anchors=anchors,
+                    summary=summary_text,
+                    before_tokens=before,
+                    after_tokens=after,
+                    summary_tokens=summary_tokens,
+                    trigger_type=decision.reason,
+                    deferred=state.defer_count,
+                    duration_ms=duration_ms,
+                )
+                if (not skipped and self._settings.eval_enabled)
+                else None
+            )
 
             _emit(
                 writer,
@@ -482,6 +653,7 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
                     "window": self._budget.window,
                     "duration_ms": duration_ms,
                     "degraded": False,
+                    "evaluation": evaluation,
                 },
             )
             if skipped:
@@ -493,12 +665,6 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
             deferred_count = state.defer_count
             state.last_compact_call = state.calls
             state.defer_count = 0
-            summary_text = message_text(modified_messages[0]) if modified_messages else ""
-            summary_tokens = (
-                self._count_tokens([modified_messages[0]], None, None)
-                if modified_messages
-                else 0
-            )
             recorded = await self._record(
                 request=request,
                 compaction_id=compaction_id,
@@ -515,7 +681,18 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
                 messages_before=len(effective),
                 messages_after=len(modified_messages),
                 cutoff=cutoff,
+                evaluation=evaluation,
             )
+            # 下一次模型调用时核对压缩是否真的被消费（防止再次退回全量历史）。
+            if recorded is not None:
+                state.pending_verify = {
+                    "compaction_id": compaction_id,
+                    "recorded": recorded,
+                    "estimate_before": previous_estimate or before,
+                    "estimate_after": after,
+                    "real_before": reported,
+                    "attempts": 0,
+                }
             self._schedule_judge(
                 recorded,
                 summary=summary_text,
@@ -538,6 +715,7 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
         token_handle = _CURRENT_ANCHORS.set(anchors)
         writer_handle = _CURRENT_WRITER.set(writer)
         id_handle = _CURRENT_COMPACTION_ID.set(compaction_id)
+        force_handle = _FORCE_SUMMARIZE.set(True)
         try:
             result = await super().awrap_model_call(request, observing_handler)
         except CompactionSummaryError as exc:
@@ -570,6 +748,7 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
             )
         finally:
             self._stop_heartbeat(compaction_id)
+            _FORCE_SUMMARIZE.reset(force_handle)
             _CURRENT_COMPACTION_ID.reset(id_handle)
             _CURRENT_WRITER.reset(writer_handle)
             _CURRENT_ANCHORS.reset(token_handle)
@@ -703,6 +882,7 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
         messages_before: int,
         messages_after: int,
         cutoff: int,
+        evaluation: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         context = getattr(request.runtime, "context", None)
         store = getattr(request.runtime, "store", None)
@@ -712,16 +892,17 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
         if not user_id or not thread_id:
             return None
 
-        evaluation = evaluate_compaction(
-            anchors=anchors,
-            summary=summary,
-            before_tokens=before,
-            after_tokens=after,
-            summary_tokens=summary_tokens,
-            trigger_type=trigger_type,
-            deferred=deferred,
-            duration_ms=duration_ms,
-        ) if CONTEXT_COMPACT_EVAL_ENABLED else {"status": "skipped"}
+        if evaluation is None:
+            evaluation = evaluate_compaction(
+                anchors=anchors,
+                summary=summary,
+                before_tokens=before,
+                after_tokens=after,
+                summary_tokens=summary_tokens,
+                trigger_type=trigger_type,
+                deferred=deferred,
+                duration_ms=duration_ms,
+            ) if self._settings.eval_enabled else {"status": "skipped"}
 
         history_path = ""
         history_root = getattr(self, "_history_path_prefix", "")
@@ -770,6 +951,7 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
                 "saved_tokens": max(before - after, 0),
                 "summary_tokens": summary_tokens,
                 "summary_preview": truncate_text(summary, 600),
+                "summary": truncate_text(summary, _SUMMARY_FULL_LIMIT),
                 "history_file": history_path,
                 "anchors_total": len(anchors),
             },
@@ -807,7 +989,7 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
         after: int,
     ) -> None:
         """异步 LLM 时机裁判；失败时保留规则标签。"""
-        if not recorded or not CONTEXT_COMPACT_EVAL_JUDGE:
+        if not recorded or not self._settings.eval_judge:
             return
         task = asyncio.create_task(
             self._judge_and_update(
@@ -859,6 +1041,8 @@ class HarnessContextCompactionMiddleware(SummarizationMiddleware):
             f"LLM 裁判：{verdict['reason']}（规则标签：{evaluation['rule_timing']}）"
         )
         event["evaluation"] = evaluation
+        # 回写到共享快照，避免后到的消费性校验覆盖裁判结果（反之亦然）。
+        recorded["evaluation"] = evaluation
         await update_trajectory_event(
             store,
             user_id=user_id,
@@ -879,10 +1063,10 @@ class HarnessCompactionToolMiddleware(SummarizationToolMiddleware):
         return ""
 
     async def _arun_compact(self, runtime: Any) -> Any:
-        if not CONTEXT_COMPACT_ENABLED:
+        summarization = self._summarization
+        if not summarization._settings.enabled:
             return await super()._arun_compact(runtime)
 
-        summarization = self._summarization
         state_messages = list(runtime.state.get("messages", []) or [])
         event = runtime.state.get(SUMMARIZATION_EVENT_KEY)
         effective = summarization._apply_event_to_messages(state_messages, event)
@@ -938,6 +1122,20 @@ class HarnessCompactionToolMiddleware(SummarizationToolMiddleware):
             else before
         )
         duration_ms = int((time.monotonic() - started_mono) * 1000)
+        evaluation = (
+            evaluate_compaction(
+                anchors=anchors,
+                summary=summary_text,
+                before_tokens=before,
+                after_tokens=after,
+                summary_tokens=summarization._count_tokens([summary_message], None, None),
+                trigger_type="manual",
+                deferred=0,
+                duration_ms=duration_ms,
+            )
+            if summarization._settings.eval_enabled
+            else {"status": "skipped"}
+        )
         if status == "done":
             _emit(
                 runtime.stream_writer,
@@ -954,6 +1152,7 @@ class HarnessCompactionToolMiddleware(SummarizationToolMiddleware):
                     "window": budget.window,
                     "duration_ms": duration_ms,
                     "degraded": False,
+                    "evaluation": evaluation,
                 },
             )
         else:
@@ -979,16 +1178,6 @@ class HarnessCompactionToolMiddleware(SummarizationToolMiddleware):
         user_id = str(_context_value(context, "user_id", "") or "")
         thread_id = str(_context_value(context, "thread_id", "") or "")
         run_id = str(_context_value(context, "trajectory_run_id", "") or thread_id)
-        evaluation = evaluate_compaction(
-            anchors=anchors,
-            summary=summary_text,
-            before_tokens=before,
-            after_tokens=after,
-            summary_tokens=summarization._count_tokens([summary_message], None, None),
-            trigger_type="manual",
-            deferred=0,
-            duration_ms=duration_ms,
-        ) if CONTEXT_COMPACT_EVAL_ENABLED else {"status": "skipped"}
         if user_id and thread_id:
             manual_event = {
                 "id": f"{compaction_id}:evt",
@@ -1028,6 +1217,7 @@ class HarnessCompactionToolMiddleware(SummarizationToolMiddleware):
                     "after_tokens": after,
                     "saved_tokens": max(before - after, 0),
                     "summary_preview": truncate_text(summary_text, 600),
+                    "summary": truncate_text(summary_text, _SUMMARY_FULL_LIMIT),
                     "history_file": getattr(
                         summarization, "_history_path_prefix", ""
                     ),
@@ -1062,6 +1252,7 @@ async def force_compact_messages(
     messages: list[Any],
     event: dict[str, Any] | None,
     budget: ContextBudget,
+    settings: CompactionSettings | None = None,
     control_anchors: list[str] | None = None,
 ) -> dict[str, Any]:
     """对一段会话历史强制执行一次压缩。
@@ -1077,6 +1268,7 @@ async def force_compact_messages(
         summary_model,
         StateBackend(),
         budget=budget,
+        settings=settings,
     )
     effective = middleware._apply_event_to_messages(messages, event)
     if len(effective) <= 1:
@@ -1137,6 +1329,7 @@ async def record_manual_compaction(
     budget: ContextBudget,
     context_used_before: int | None = None,
     context_used_after: int | None = None,
+    eval_enabled: bool | None = None,
 ) -> dict[str, Any] | None:
     """把一次手动压缩写成轨迹事件，供上下文时间线与压缩列表展示。"""
     if (
@@ -1161,6 +1354,11 @@ async def record_manual_compaction(
     duration_ms = int(result.get("duration_ms") or 0)
     started = result.get("started") or _now()
     compaction_id = f"cp-manual-{int(started.timestamp())}"
+    use_eval = (
+        eval_enabled
+        if eval_enabled is not None
+        else build_compaction_settings().eval_enabled
+    )
     evaluation = (
         evaluate_compaction(
             anchors=anchors,
@@ -1172,7 +1370,7 @@ async def record_manual_compaction(
             deferred=0,
             duration_ms=duration_ms,
         )
-        if CONTEXT_COMPACT_EVAL_ENABLED
+        if use_eval
         else {"status": "skipped"}
     )
     event = {
@@ -1214,6 +1412,7 @@ async def record_manual_compaction(
             "saved_tokens": max(context_before - context_after, 0),
             "summary_tokens": int(result.get("summary_tokens") or 0),
             "summary_preview": truncate_text(summary, 600),
+            "summary": truncate_text(summary, _SUMMARY_FULL_LIMIT),
             "history_file": "",
             "anchors_total": len(anchors),
         },

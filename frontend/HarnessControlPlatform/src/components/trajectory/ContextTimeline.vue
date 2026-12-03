@@ -345,6 +345,12 @@ interface AdornerData {
 
 const hover = ref<AdornerData | null>(null)
 const selectedId = ref<string>('')
+// 压缩摘要默认只展示节选，用户可展开查看全文；切换记录时复位。
+const summaryExpanded = ref(false)
+
+watch(selectedId, () => {
+  summaryExpanded.value = false
+})
 
 watch(
   compactions,
@@ -358,6 +364,22 @@ watch(
 
 const selected = computed(
   () => compactions.value.find((item) => item.id === selectedId.value) || null,
+)
+
+// 摘要全文与节选：旧记录只有节选，此时不显示“查看全部”。
+const summaryFull = computed(() =>
+  String(selected.value?.compaction_result?.summary || ''),
+)
+const summaryPreview = computed(() =>
+  String(selected.value?.compaction_result?.summary_preview || ''),
+)
+const canExpandSummary = computed(
+  () => summaryFull.value.length > summaryPreview.value.length + 20,
+)
+const summaryText = computed(() =>
+  summaryExpanded.value && summaryFull.value
+    ? summaryFull.value
+    : summaryPreview.value || '无',
 )
 
 const fmt = (value: number) => value.toLocaleString('zh-CN')
@@ -378,6 +400,8 @@ const HINTS = {
     '这次整理的耗时，包含生成摘要、保存原文、核对关键信息的时间。整理期间对话会短暂暂停。',
   retrieval:
     '压缩后如果助手需要细节，会回头读取保存的原文。\n这里统计读取了几次、以及这些读取额外消耗了多少 token。数字越小说明摘要越够用。',
+  consumed:
+    '压缩是否真的生效：系统会用压缩后的真实输入核对。\n自动压缩看紧随其后的一次调用；手动压缩看后续第二次调用（第一次仍带压缩前的回执）。\n若实际占用回到压缩前水平，会标记为“未生效”。',
   integrity:
     '系统对这条压缩记录做了指纹校验，用来确认记录没有被改动过。\n“旧记录”表示这次压缩发生在校验功能上线之前，没有指纹可比对。',
   archive:
@@ -917,6 +941,22 @@ watch(
             <span class="v mono">{{ fmt(Number(selected.compaction_result?.after_tokens || 0)) }} tok</span>
           </div>
           <div class="detail-row">
+            <span class="k">压缩是否生效<InfoHint title="压缩是否生效" :text="HINTS.consumed" /></span>
+            <span class="v mono">
+              <template v-if="selected.evaluation?.consumption?.checked">
+                <em
+                  class="verify"
+                  :class="selected.evaluation.consumption.consumed ? 'ok' : 'bad'"
+                >
+                  {{ selected.evaluation.consumption.consumed ? '已生效' : '未生效' }}
+                </em>
+                · 实际
+                {{ fmt(Number(selected.evaluation.consumption.observed_tokens || 0)) }} tok
+              </template>
+              <template v-else>待验证</template>
+            </span>
+          </div>
+          <div class="detail-row">
             <span class="k">腾出空间<InfoHint title="腾出空间" :text="HINTS.saved" /></span>
             <span class="v mono">{{ fmt(Number(selected.compaction_result?.saved_tokens || 0)) }} tok</span>
           </div>
@@ -954,8 +994,16 @@ watch(
             <span class="v mono wrap">{{ selected.compaction_result?.history_file || '未记录' }}</span>
           </div>
           <div class="detail-row block">
-            <span class="k">压缩后摘要（节选）<InfoHint title="压缩后摘要" :text="HINTS.summary" /></span>
-            <span class="v preview">{{ selected.compaction_result?.summary_preview || '无' }}</span>
+            <span class="k">压缩后摘要<InfoHint title="压缩后摘要" :text="HINTS.summary" /></span>
+            <span class="v preview" :class="{ expanded: summaryExpanded }">{{ summaryText }}</span>
+            <button
+              v-if="canExpandSummary"
+              class="summary-toggle"
+              type="button"
+              @click="summaryExpanded = !summaryExpanded"
+            >
+              {{ summaryExpanded ? '收起' : `查看全部（${fmt(summaryFull.length)} 字符）` }}
+            </button>
           </div>
           <div class="detail-row block">
             <span class="k">系统判断<InfoHint title="系统判断" :text="HINTS.verdict" /></span>
@@ -1454,6 +1502,30 @@ watch(
   padding: 6px 8px;
   border-radius: 7px;
   background: rgba(0, 0, 0, 0.22);
+}
+
+.detail-row .v.preview.expanded {
+  max-height: 420px;
+}
+
+.summary-toggle {
+  grid-column: 1;
+  justify-self: start;
+  margin-top: 0;
+  padding: 4px 10px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #b8c4ff;
+  background: rgba(124, 140, 255, 0.12);
+  border: 1px solid rgba(124, 140, 255, 0.32);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.summary-toggle:hover {
+  background: rgba(124, 140, 255, 0.2);
+  border-color: rgba(124, 140, 255, 0.5);
 }
 
 @media (max-width: 960px) {

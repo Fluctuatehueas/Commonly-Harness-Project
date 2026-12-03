@@ -69,6 +69,7 @@ const icon = computed<IconName>(() => {
   if (msg.value.kind === 'subagent') return 'bot'
   if (msg.value.kind === 'assistant') return 'message'
   if (msg.value.kind === 'interrupt') return 'shield'
+  if (msg.value.kind === 'compaction') return 'archive'
   if (skill.value) return 'sparkles'
   if (mcp.value) return 'server'
   if (plugin.value) return 'plug'
@@ -82,6 +83,7 @@ const label = computed(() => {
     return value.markerType === 'taskflow' ? '命中任务流' : '采用经验'
   }
   if (value.kind === 'reasoning') return '思考'
+  if (value.kind === 'compaction') return '上下文压缩'
   if (value.kind === 'subagent') {
     return effectiveAgent.value
       ? `子智能体 ${effectiveAgent.value} 输出`
@@ -106,6 +108,11 @@ const statusText = computed(() => {
     if (msg.value.resolved === 'approved') return '已批准'
     if (msg.value.resolved === 'rejected') return '已拒绝'
     return '已回复'
+  }
+  if (msg.value.kind === 'compaction') {
+    if (msg.value.status === 'calling') return '进行中'
+    if (msg.value.status === 'error') return '失败'
+    return '已完成'
   }
   if (msg.value.status === 'calling') return '执行中'
   if (msg.value.status === 'error') return '失败'
@@ -235,7 +242,7 @@ onBeforeUnmount(() => registry?.delete(props.node.msg.id))
     </div>
 
     <div v-if="hasDetail && open" class="tnode-body">
-      <template v-if="msg.kind === 'reasoning' || msg.kind === 'subagent' || msg.kind === 'assistant' || msg.kind === 'interrupt'">
+      <template v-if="msg.kind === 'reasoning' || msg.kind === 'subagent' || msg.kind === 'assistant' || msg.kind === 'interrupt' || msg.kind === 'compaction'">
         <div class="prose">{{ msg.content }}</div>
       </template>
       <template v-else>

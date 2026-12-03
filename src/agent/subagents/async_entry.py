@@ -34,6 +34,7 @@ from agent.config import (
     get_main_model,
     get_summary_model,
 )
+from agent.context.budget import load_context_config
 from agent.middlewares.agent_protection import build_agent_protection_middleware
 from agent.middlewares.model_concurrency import ModelConcurrencyMiddleware
 from agent.middlewares.skills_sync import SandboxSkillsMiddleware
@@ -105,6 +106,8 @@ def build_async_subagent_graph(
                 summary_model=get_summary_model(),
                 model_run_limit=ASYNC_SUBAGENT_MODEL_RUN_LIMIT,
                 tool_run_limit=ASYNC_SUBAGENT_TOOL_RUN_LIMIT,
+                # 与主 Agent 共用同一份用户级压缩配置。
+                user_context=load_context_config(user_id),
             ),
             # 远程图同样需要时间属性：入口委派消息补时，模型/工具消息渲染时间。
             # 放在最内层，确保压缩重写消息列表后依然渲染时间前缀。

@@ -23,6 +23,7 @@ import FilePanel from '@/components/chat/FilePanel.vue'
 import MarkdownView from '@/components/chat/MarkdownView.vue'
 import MediaViewer from '@/components/chat/MediaViewer.vue'
 import InterruptCard from '@/components/chat/InterruptCard.vue'
+import CompactionBanner from '@/components/chat/CompactionBanner.vue'
 import CollapsibleText from '@/components/chat/CollapsibleText.vue'
 import ReasoningStream from '@/components/chat/ReasoningStream.vue'
 import FileTypeIcon from '@/components/chat/FileTypeIcon.vue'
@@ -1678,6 +1679,9 @@ onBeforeUnmount(() => {
           :items="bindingChips"
           @remove="removeBinding"
         />
+
+        <!-- 与聊天页保持一致：任务执行中的硬水位压缩也展示同一套动画。 -->
+        <CompactionBanner :state="chat.compaction" />
 
         <div class="composer-shell" @paste="onClipboardPaste">
           <div v-if="pendingFiles.length" class="pending-row">

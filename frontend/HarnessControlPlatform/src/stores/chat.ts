@@ -63,6 +63,8 @@ export interface ChatMsg {
     | 'system'
     | 'taskflow'
     | 'scheduler'
+    // 上下文压缩：执行中作为轨迹节点，结束后保留一条带评估结果的条目
+    | 'compaction'
     // 仅前端渲染的流程标记：经验命中 / 任务流命中，不写入轨迹存储
     | 'marker'
     // 本轮终止原因，仅本地展示，不写入历史
@@ -275,6 +277,59 @@ function applyCompactionUsage(state: ThreadChat, evt: SseEvent) {
   if (rawWindow > 0) state.sessionTokens.contextWindow = rawWindow
 }
 
+const COMPACTION_TIMING_LABEL: Record<string, string> = {
+  good: '正常',
+  deferred: '延迟后压缩',
+  forced: '强制压缩',
+  manual: '手动压缩',
+  early: '偏早',
+  late: '偏晚',
+}
+
+/** 把压缩回执整理成一句可读的评估结果，写入轨迹条目。 */
+function compactionEvaluationText(evt: SseEvent): string {
+  const parts: string[] = []
+  const saved = Number(evt.saved_tokens || 0)
+  if (saved > 0) parts.push(`节省 ${saved.toLocaleString('zh-CN')} tok`)
+  const evaluation = evt.evaluation as Record<string, unknown> | undefined
+  if (evaluation && String(evaluation.status || '') !== 'skipped') {
+    const kept = Number(evaluation.anchors_kept ?? 0)
+    const total = Number(evaluation.anchors_total ?? 0)
+    if (total > 0) {
+      const pct = Math.round(Number(evaluation.fidelity ?? 0) * 100)
+      parts.push(`关键信息 ${kept}/${total}（${pct}%）`)
+    }
+    const timing = String(evaluation.timing || '')
+    if (timing) parts.push(`时机 ${COMPACTION_TIMING_LABEL[timing] || timing}`)
+  }
+  const duration = Number(evt.duration_ms || 0)
+  if (duration > 0) parts.push(`耗时 ${(duration / 1000).toFixed(1)}s`)
+  return parts.join(' · ')
+}
+
+/** 压缩轨迹节点：执行中展示动画，结束后保留评估结果。 */
+function upsertCompactionNode(
+  state: ThreadChat,
+  compactionId: string,
+  patch: Partial<ChatMsg> & { content?: string },
+): ChatMsg {
+  const id = `cp-node-${compactionId}`
+  let node = state.messages.find((message) => message.id === id)
+  if (!node) {
+    node = {
+      id,
+      kind: 'compaction',
+      content: '正在压缩与评估上下文…',
+      status: 'calling',
+      streaming: true,
+      at: Date.now(),
+    }
+    state.messages.push(node)
+  }
+  Object.assign(node, patch)
+  return node
+}
+
 /** 压缩结束后把缓冲的正文回放到当前气泡。 */
 function flushCompactionBuffer(state: ThreadChat) {
   const text = state.compactionBuffer
@@ -366,6 +421,20 @@ function summarizeResume(payload: Record<string, unknown>): string {
       )
       .join('、')
       .slice(0, 120)
+  }
+
+  const answers = payload.answers as
+    | { question_id?: string; selected?: string[]; free_text?: string }[]
+    | undefined
+  if (Array.isArray(answers) && answers.length) {
+    const rendered = answers.map((item, index) => {
+      const questionId = item.question_id || `q${index + 1}`
+      const picked = Array.isArray(item.selected) ? item.selected.join('/') : ''
+      const note = typeof item.free_text === 'string' ? item.free_text.trim() : ''
+      const detail = [picked, note].filter(Boolean).join(' ')
+      return `${questionId}=${detail || '未填'}`
+    })
+    return `作答 ${answers.length} 题：${rendered.join('；')}`.slice(0, 160)
   }
 
   const parts: string[] = []
@@ -1168,6 +1237,12 @@ export const useChatStore = defineStore('chat', () => {
           content: `正在压缩与评估上下文 · 已用 ${used.toLocaleString('zh-CN')} / ${limit.toLocaleString('zh-CN')}（${Math.round(pct * 100)}%）`,
           at: Date.now(),
         })
+        // 轨迹内同步放一个进行中的压缩节点，结束后原地定格为评估结果。
+        upsertCompactionNode(state, compactionId, {
+          content: '正在压缩与评估上下文…',
+          status: 'calling',
+          streaming: true,
+        })
         armCompactionWatchdog(state)
         break
       }
@@ -1176,6 +1251,9 @@ export const useChatStore = defineStore('chat', () => {
         armCompactionWatchdog(state)
         const next = String(evt.phase || '')
         if (next !== 'verify' || state.compaction.phase === 'evaluating') break
+        upsertCompactionNode(state, state.compaction.compactionId, {
+          content: '正在评估压缩结果…',
+        })
         // 进入“评估”阶段前保证“压缩”阶段至少展示一段时间。
         scheduleCompaction(state, stageWait(state.compaction.startedAt), () => {
           if (!state.compaction || state.compaction.exiting) return
@@ -1190,8 +1268,32 @@ export const useChatStore = defineStore('chat', () => {
       case 'compaction_end': {
         clearCompactionWatchdog(state)
         const current = state.compaction
+        const endId = String(evt.compaction_id || '')
+        const finalNodePatch = (): Partial<ChatMsg> => {
+          if (Boolean(evt.degraded)) {
+            return {
+              status: 'error',
+              streaming: false,
+              content: '上下文压缩失败，已使用兜底策略继续',
+            }
+          }
+          if (String(evt.status || 'done') === 'skipped') {
+            return {
+              status: 'done',
+              streaming: false,
+              content: '上下文压缩未执行（跳过）',
+            }
+          }
+          const detail = compactionEvaluationText(evt)
+          return {
+            status: 'done',
+            streaming: false,
+            content: `已进行上下文压缩，评估结果：${detail || '完成'}`,
+          }
+        }
         if (!current) {
-          // 页面未处于压缩态：只更新占用统计。
+          // 页面未处于压缩态（例如中途刷新）：仍补一条轨迹条目。
+          if (endId) upsertCompactionNode(state, endId, finalNodePatch())
           applyCompactionUsage(state, evt)
           break
         }
@@ -1209,6 +1311,8 @@ export const useChatStore = defineStore('chat', () => {
           state.compaction.exiting = true
           state.compaction.phase = 'exiting'
           if (note && !degraded) note.content = '上下文已压缩，继续执行'
+          // 动画退场的同时，轨迹节点定格为最终评估条目。
+          upsertCompactionNode(state, current.compactionId, finalNodePatch())
           flushCompactionBuffer(state)
           applyCompactionUsage(state, evt)
           if (String(evt.status || 'done') !== 'skipped') state.compactionCount += 1
@@ -1236,6 +1340,11 @@ export const useChatStore = defineStore('chat', () => {
             (message) => message.id === `cp-note-${state.compaction?.compactionId}`,
           )
           if (note) note.content = '上下文压缩失败，已使用兜底策略继续'
+          upsertCompactionNode(state, state.compaction.compactionId, {
+            status: 'error',
+            streaming: false,
+            content: '上下文压缩失败，已使用兜底策略继续',
+          })
         }
         break
       }
