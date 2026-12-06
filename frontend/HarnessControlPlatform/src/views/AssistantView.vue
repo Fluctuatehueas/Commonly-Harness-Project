@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<script setup lang="ts">
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿<script setup lang="ts">
 // 悬浮助手面板：独立不透明窗口，系统级拖拽与缩放交给 Electron。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -1209,11 +1209,14 @@ watch(
   },
 )
 
-// 一轮结束后刷新会话标题与文件抽屉
+// 一轮结束后刷新会话标题与文件抽屉；同时把本轮新增文件归档到对应助手消息，
+// 否则悬浮助手不会渲染 ProducedFilesCard（与对话页保持一致）。
 watch(
   () => chat.turnVersion,
   () => {
     if (backendOnline.value) void sessions.refresh()
+    const threadId = chat.lastTurnThreadId
+    if (threadId) void files.markRound(threadId, chat.lastFinalIdFor(threadId))
     fileRefreshKey.value += 1
   },
 )

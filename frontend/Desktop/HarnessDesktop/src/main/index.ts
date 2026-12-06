@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
-import { getBackendStatus, startBackend, stopBackend } from './backend'
+import { getBackendStatus, startBackend, stopBackendSync } from './backend'
 import {
   attachMainWindowBehavior,
   markQuitting,
@@ -172,10 +172,10 @@ app.whenReady().then(() => {
 // explicitly with Cmd + Q.
 app.on('before-quit', () => {
   markQuitting()
-  void stopBackend()
+  stopBackendSync()
 })
 app.on('will-quit', () => {
-  void stopBackend()
+  stopBackendSync()
 })
 
 app.on('window-all-closed', () => {

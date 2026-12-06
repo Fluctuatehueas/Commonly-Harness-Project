@@ -1,6 +1,7 @@
 import { app } from 'electron'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { createConnection } from 'node:net'
 import { join, resolve } from 'node:path'
 
 /** 后端健康状态；渲染进程通过 IPC 读取。 */
@@ -86,8 +87,7 @@ function applyHealth(payload: HealthPayload | null): void {
       error: child ? '后端启动超时，请查看控制台日志' : '后端不可达',
     }
     return
-  }
-  const integrity = String(payload.integrity || 'unknown')
+  }  const integrity = String(payload.integrity || 'unknown')
   const lowIntegrity = Boolean(payload.low_integrity)
   status = {
     ...status,
@@ -103,12 +103,65 @@ function applyHealth(payload: HealthPayload | null): void {
   }
 }
 
+/** 端口是否已有进程在监听（不关心是否健康）。 */
+function portListening(port: number, timeoutMs = 800): Promise<boolean> {
+  return new Promise((resolveProbe) => {
+    const socket = createConnection({ host: HOST, port })
+    let settled = false
+    const done = (value: boolean): void => {
+      if (settled) return
+      settled = true
+      socket.removeAllListeners()
+      socket.destroy()
+      resolveProbe(value)
+    }
+    socket.setTimeout(timeoutMs)
+    socket.once('connect', () => done(true))
+    socket.once('timeout', () => done(false))
+    socket.once('error', () => done(false))
+  })
+}
+
+/** Windows 下查占用端口的 PID，用于把“残留后端”说清楚。 */
+function listeningOwnerPids(port: number): string {
+  if (process.platform !== 'win32') return ''
+  try {
+    const output = execFileSync('netstat', ['-ano'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+    })
+    const pids = output
+      .split(/\r?\n/)
+      .filter((line) => line.includes(`:${port} `) && /LISTENING/i.test(line))
+      .map((line) => line.trim().split(/\s+/).pop() || '')
+      .filter(Boolean)
+    return Array.from(new Set(pids)).join(', ')
+  } catch {
+    return ''
+  }
+}
+
 export async function startBackend(): Promise<BackendStatus> {
   const existing = await probe()
   if (existing) {
     // 已有后端在运行（可能是用户手动启动）：直接复用，不接管生命周期。
     owned = false
     applyHealth(existing)
+    return status
+  }
+
+  // 端口被占用但健康检查不通：大概率是上次异常退出的残留后端。
+  // 此时绝不能再 spawn 一个——Windows 的 SO_REUSEADDR 允许多个进程同时
+  // 监听同一端口，会累积出一堆“死”监听并让请求随机打到僵死进程。
+  if (await portListening(PORT)) {
+    const owners = listeningOwnerPids(PORT)
+    status = {
+      ...status,
+      running: false,
+      owned: false,
+      error: `端口 ${PORT} 已被占用${owners ? `（PID ${owners}）` : ''}，但 /health 不可用，可能是残留后端；请先结束该进程后重启`,
+    }
     return status
   }
 
@@ -128,6 +181,9 @@ export async function startBackend(): Promise<BackendStatus> {
         ...process.env,
         HARNESS_API_HOST: HOST,
         HARNESS_API_PORT: String(PORT),
+        // 后端用该 PID 做父进程看门狗：Electron 崩溃/被强杀时自动退出，
+        // 避免残留进程继续占用 8000。
+        HARNESS_PARENT_PID: String(process.pid),
       },
     })
     owned = true
@@ -158,7 +214,13 @@ export function getBackendStatus(): BackendStatus {
   return status
 }
 
-export async function stopBackend(): Promise<void> {
+/**
+ * 同步结束后端进程树。
+ *
+ * 必须同步：`before-quit` / Windows `session-end` 之后 Electron 可能立刻退出，
+ * 异步 spawn 的 taskkill 来不及跑完，Python 子进程就会变成孤儿并占住 8000。
+ */
+export function stopBackendSync(): void {
   if (!child || !owned) return
   const pid = child.pid
   child = null
@@ -166,11 +228,18 @@ export async function stopBackend(): Promise<void> {
   if (!pid) return
   if (process.platform === 'win32') {
     // Windows 没有 SIGTERM 语义，必须杀进程树，避免 uvicorn 子进程残留。
-    spawn('taskkill', ['/pid', String(pid), '/f', '/t'], { windowsHide: true })
+    try {
+      execFileSync('taskkill', ['/pid', String(pid), '/f', '/t'], {
+        windowsHide: true,
+        timeout: 5000,
+      })
+    } catch {
+      // 进程可能已退出
+    }
     return
   }
   try {
-    process.kill(-pid, 'SIGTERM')
+    process.kill(-pid, 'SIGKILL')
   } catch {
     // 进程可能已退出
   }

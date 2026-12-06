@@ -10,6 +10,7 @@ import {
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { is } from '@electron-toolkit/utils'
+import { stopBackendSync } from './backend'
 
 /** 当前正在工作的会话快照：由各渲染窗口上报，托盘弹窗汇总展示。 */
 export interface RunningSessionInfo {
@@ -83,6 +84,16 @@ export function attachMainWindowBehavior(win: BrowserWindow): void {
   })
   win.on('show', () => {
     win.setSkipTaskbar(false)
+  })
+  // Windows 关机/重启/注销不会走 app.before-quit。query 阶段先放行窗口
+  // 关闭（否则“隐藏到托盘”的 close 拦截会让系统提示有进程阻止关机），
+  // session-end 阶段同步杀掉后端进程树，避免 8000 残留。
+  win.on('query-session-end', () => {
+    markQuitting()
+  })
+  win.on('session-end', () => {
+    markQuitting()
+    stopBackendSync()
   })
 }
 

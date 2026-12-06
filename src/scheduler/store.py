@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any, Optional
 
 from .models import CheckpointDecision, RunState, SchedulePlan
@@ -106,12 +107,16 @@ class SchedulerStore:
     async def setup(self) -> None:
         if self._ready:
             return
+        started = time.perf_counter()
         conn = await self._get_conn()
         async with conn.cursor() as cur:
             for statement in DDL_STATEMENTS:
                 await cur.execute(statement)
         self._ready = True
-        logger.info("scheduler 表结构就绪")
+        logger.info(
+            "scheduler 表结构就绪（建连+DDL %.0f ms）",
+            (time.perf_counter() - started) * 1000,
+        )
 
     async def close(self) -> None:
         if self._conn is not None and not self._conn.closed:

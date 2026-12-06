@@ -11,6 +11,7 @@ import os
 import shutil
 import sys # 判断平台用
 import tempfile
+import time
 from contextlib import AsyncExitStack # 异步上下文管理器栈，用于在异常/取消时成对回收多个资源。
 from pathlib import Path
 from typing import Any
@@ -1145,35 +1146,46 @@ async def create_async_persistence() -> tuple[Any, Any]:
 
     # 任意建连或 setup 失败（包括取消）都回收已经创建的连接；成功后移交给 Loader。
     logger.info(
-        "连接 PostgreSQL：%s:%s/%s（超时 %ss）",
+        "连接 PostgreSQL：%s:%s/%s（connect_timeout=%ss）",
         DB_HOST,
         DB_PORT,
         DB_NAME,
         DB_CONNECT_TIMEOUT,
     )
-    async with AsyncExitStack() as resources:
-        store_connection = await AsyncConnection.connect(
+    started = time.perf_counter()
+
+    async def _connect() -> Any:
+        return await AsyncConnection.connect(
             POSTGRES_URI,
             autocommit=True,
             prepare_threshold=0,
             row_factory=dict_row,
             connect_timeout=DB_CONNECT_TIMEOUT,
         )
-        resources.push_async_callback(store_connection.close)
-        checkpointer_connection = await AsyncConnection.connect(
-            POSTGRES_URI,
-            autocommit=True,
-            prepare_threshold=0,
-            row_factory=dict_row, # 查询结果行按字典返回。
-            connect_timeout=DB_CONNECT_TIMEOUT,
+
+    async with AsyncExitStack() as resources:
+        # Store 与 Checkpointer 各自持有一条连接，二者互不依赖：
+        # 并行建连，避免把两次 TCP 握手串行叠加进启动耗时。
+        results = await asyncio.gather(
+            _connect(), _connect(), return_exceptions=True,
         )
-        resources.push_async_callback(checkpointer_connection.close)
+        # 先把成功的连接登记到回收栈，再抛错，确保失败路径不泄漏另一条连接。
+        for item in results:
+            if not isinstance(item, BaseException):
+                resources.push_async_callback(item.close)
+        for item in results:
+            if isinstance(item, BaseException):
+                raise item
+        store_connection, checkpointer_connection = results[0], results[1]
         store = AsyncPostgresStore(conn=store_connection)
         checkpointer = AsyncPostgresSaver(conn=checkpointer_connection)
-        # setup 只维护框架表结构，不覆盖历史数据。
-        await store.setup()
-        await checkpointer.setup()
+        # setup 只维护框架表结构，不覆盖历史数据；两条连接独立，可并行执行。
+        await asyncio.gather(store.setup(), checkpointer.setup())
         resources.pop_all()
+        logger.info(
+            "PostgreSQL 就绪（建连+表结构 %.0f ms）",
+            (time.perf_counter() - started) * 1000,
+        )
         return store, checkpointer # 长期记忆/短期记忆
 
 async def close_async_persistence(store: Any, checkpointer: Any) -> None:

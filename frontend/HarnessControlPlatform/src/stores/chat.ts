@@ -952,14 +952,16 @@ export const useChatStore = defineStore('chat', () => {
         state.compactionBuffer += text
         return
       }
-      // 子 Agent 的文本流会被推理 / 工具事件打断；按（来源 + 父委派）
-      // 合并成一条完整输出，避免出现「松江区」「6,608 人」这种碎片节点。
-      if (kind === 'subagent') {
+      // 子 Agent 的文本 / 思考流会被工具事件或并发子 Agent 的其他 chunk 打断。
+      // 按（类型 + 来源 + 父委派）回找仍在流式的节点合并，避免每来一个 chunk
+      // 就新建一条轨迹（委派一个子 Agent 能产生上千条“思考”节点）。
+      // 主 Agent 的思考保持相邻合并，确保它仍按时间穿插在工具调用之间。
+      if (kind === 'subagent' || (kind === 'reasoning' && source !== 'main')) {
         const merged = [...state.messages]
           .reverse()
           .find(
             (message) =>
-              message.kind === 'subagent' &&
+              message.kind === kind &&
               message.source === source &&
               message.parentToolCallId === parent &&
               message.streaming,
@@ -1057,6 +1059,25 @@ export const useChatStore = defineStore('chat', () => {
       case 'tool_start': {
         state.thinking = false
         const kind = evt.tool_kind ? String(evt.tool_kind) : undefined
+        const toolSource = String(evt.source || 'main')
+        const toolParent = evt.parent_tool_call_id
+          ? String(evt.parent_tool_call_id)
+          : undefined
+        if (toolSource !== 'main') {
+          // 工具调用是子 Agent 思考段的自然边界：结束当前思考节点，
+          // 下一段思考另起一条，既保持与工具的时间顺序，也不会按 chunk 爆炸。
+          // 只结束同一委派实例（parent 相同）的节点，避免同名并发实例互相截断。
+          for (const message of state.messages) {
+            if (
+              message.kind === 'reasoning' &&
+              message.source === toolSource &&
+              message.parentToolCallId === toolParent &&
+              message.streaming
+            ) {
+              message.streaming = false
+            }
+          }
+        }
         state.messages.push({
           id: uid('t'),
           kind: 'tool',
@@ -1068,9 +1089,9 @@ export const useChatStore = defineStore('chat', () => {
           args: '',
           result: '',
           status: 'calling',
-          source: String(evt.source || 'main'),
+          source: toolSource,
           subagentName: evt.subagent_name ? String(evt.subagent_name) : undefined,
-          parentToolCallId: evt.parent_tool_call_id ? String(evt.parent_tool_call_id) : undefined,
+          parentToolCallId: toolParent,
           at: Date.now(),
         })
         break

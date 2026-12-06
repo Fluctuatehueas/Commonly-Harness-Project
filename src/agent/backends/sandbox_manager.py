@@ -68,6 +68,9 @@ class SandboxManager:
             api_key=settings["api_key"],
             domain=f"{settings['host']}:{settings['port']}",
             use_server_proxy=settings["use_server_proxy"],
+            # 当前 OpenSandbox 服务端没有实现 /v1/metrics/events（固定 404），
+            # SDK 的 best-effort 打点只会污染启动日志，默认关闭。
+            disable_metrics=True,
         )
 
     async def initialize(self) -> None:
